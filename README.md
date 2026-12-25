@@ -8,7 +8,11 @@ Use your Mac’s desktop, terminal, files and controls from a native iPhone or i
 
 To share this Mac, open **My Mac → Sharing**, turn sharing on and choose **Copy pairing link**. The Mac app also includes a native desktop client. Open **Remote Macs → Saved Macs**, paste the other Mac’s pairing link and enter its connection passcode. Connect locally or choose **Away** after enabling away access on the host. Outgoing away connections require sharing on this Mac to be turned off first.
 
+On iPhone and iPad, tap **Connect** to start local and outside-network connection attempts together. The first verified route connects. Sharing enables outside-network access by default, and the Mac can send updated pairing details during a trusted session.
+
 **Status: early development.** Build from source for local use and contribution. Public installers are not available yet. Hardware, multi-monitor and network testing remain incomplete. Keep another way to reach an unattended Mac.
+
+The [Kotlin build and setup guide](docs/CROSS-PLATFORM.md) covers Android, Windows and Linux. The portable apps support desktop previews, optional left clicks, file transfers and private VPN addresses. High-frame-rate streaming uses separate Sunshine pairing and native Moonlight clients.
 
 ## Features
 
@@ -59,6 +63,10 @@ In Xcode, select **Trunkline**, your device and your own signing team. Copy `Con
 
 Turn on sharing in the Mac app, pair the companion on the same network, and verify Desktop and Terminal before trying away access. See [development](docs/DEVELOPMENT.md) and [security](SECURITY.md).
 
+### Personal Team refresh
+
+For development installs that expire after seven days, open **Trunkline Refresh.command** on the Mac. Select your iPad, iPhone or both. This optional local helper saves a snapshot and asks Xcode to rebuild and update the development app when due. [Setup, limits and removal](docs/IOS-REFRESH.md).
+
 ## Desktop controls
 
 Tap the passcode field to open the keyboard and scroll it into view. The eye button shows or hides the passcode while typing. Leaving the field hides it again.
@@ -68,7 +76,7 @@ In the desktop viewer, **Keyboard** opens the remote keyboard. In direct-touch m
 - Swipe **up with three fingers** for Mission Control, or **down** for App windows.
 - Swipe **left or right with three fingers** to move between the Mac’s Spaces.
 - The **Spaces and windows** menu offers the same actions without gestures. They use the Mac’s standard Control–Arrow shortcuts, which must be enabled on the host.
-- **Displays** selects a connected physical monitor, one at a time, preserving its proportions. Spaces are virtual desktops within a monitor. Create or rearrange them in Mission Control.
+- **Displays** selects one Mac display at a time and preserves its proportions. In a local Debug Mac build with the patched desktop engine, iPad users can choose **Desktop → Display → Create iPad display** before opening the stream. This adds an independent desktop for the current window. Choose **Local high** for native pixels. [Setup and limitations](docs/DISPLAY-FEASIBILITY.md). Spaces are virtual desktops within a monitor. Create or rearrange them in Mission Control.
 
 On iPhone and iPad, **Desktop → Adapt to network** adjusts video bitrate below the selected quality limit and restores it gradually when loss clears. It requires the updated Mac engine. The desktop keeps the same resolution and proportions. Encoder changes can cause a brief pause. Older hosts keep their selected fixed quality.
 

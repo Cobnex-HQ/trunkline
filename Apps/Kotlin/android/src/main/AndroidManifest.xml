@@ -1,0 +1,19 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
+    <queries><package android:name="com.limelight"/></queries>
+    <application android:icon="@mipmap/trunkline" android:label="Trunkline" android:allowBackup="false" android:usesCleartextTraffic="false"
+        android:fullBackupContent="@xml/no_backup" android:dataExtractionRules="@xml/no_export" android:theme="@style/Theme.Trunkline">
+        <service android:name="trunkline.SessionService" android:exported="false" android:foregroundServiceType="connectedDevice"/>
+        <activity android:windowSoftInputMode="adjustResize" android:launchMode="singleTop" android:name="trunkline.MainActivity" android:exported="true" android:configChanges="screenSize|orientation|smallestScreenSize|uiMode|keyboardHidden|keyboard|density|screenLayout">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

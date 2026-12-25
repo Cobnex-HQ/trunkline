@@ -5,6 +5,8 @@ import TrunklineCore
 
 @MainActor
 final class MacClientModel: ObservableObject {
+    let portable = PortableViewer()
+    let files = ClientFiles()
     let connection = MacClientConnection()
     let controls = ClientControls()
     @Published var pairingText = ""
@@ -35,9 +37,15 @@ final class MacClientModel: ObservableObject {
     init() {
         savedMacs = store.macs
         if let saved = savedMacs.first(where: { $0.id == store.selectedID }) { pairingText = saved.link; away = saved.away; loadPreferences(saved.id) }
-        connection.onDisconnect = { [weak self] in self?.stopDesktop(); self?.remote?.stop(); self?.controls.reset() }
+        files.send = { [weak self] in self?.connection.send($0) }
+        connection.onDisconnect = { [weak self] in self?.files.reset(); self?.portable.configure(nil); self?.stopDesktop(); self?.remote?.stop(); self?.controls.reset() }
         connection.onMessage = { [weak self] message in
             guard let self else { return }
+            if case let .desktopImage(data) = message { self.portable.receive(data); return }
+            if case let .accepted(_, _, flags) = message {
+                self.portable.configure(flags)
+                self.files.configure(fileFeatures: flags)
+            } else if self.portable.allowsFiles && self.files.handle(message) { return }
             if case .accepted = message, let pairing = self.pairing {
                 self.store.save(pairing, name: self.connection.name, away: self.away)
                 self.savedMacs = self.store.macs
@@ -145,6 +153,10 @@ final class MacClientModel: ObservableObject {
         window.onClose = { [weak self] in self?.stopDesktop() }
         engine.pairingCode = { [weak self, weak engine] pin in
             guard let self, let engine else { return }
+            if self.portable.enabled {
+                self.status = "Enter PIN \(pin) in Sunshine to grant separate desktop and input access."
+                return
+            }
             if let request = try? DesktopPairRequest(pin: pin, token: engine.pairingToken) { self.connection.send(.pairDesktop(request)) }
         }
         let certificateKey = "mac-desktop-cert.\(pairing.fingerprint)"

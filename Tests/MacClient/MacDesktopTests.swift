@@ -1,10 +1,143 @@
 import XCTest
 import AppKit
+import VideoToolbox
 import TrunklineCore
 @testable import TrunklineHost
 
 @MainActor
 final class MacDesktopTests: XCTestCase {
+    func testBackpressureRequiresFreshReferenceAndLimitsRequests() {
+        var gate = PortableVideoGate()
+        XCTAssertEqual(gate.action(backlogged: true, key: false, now: 1), .request)
+        XCTAssertEqual(gate.action(backlogged: true, key: true, now: 1.01), .drop)
+        XCTAssertEqual(gate.action(backlogged: false, key: false, now: 1.1), .drop)
+        XCTAssertEqual(gate.action(backlogged: false, key: false, now: 1.4), .request)
+        XCTAssertEqual(gate.action(backlogged: false, key: true, now: 1.5), .send)
+        XCTAssertEqual(gate.action(backlogged: false, key: false, now: 1.6), .send)
+    }
+
+    func testAndroidEncoderProducesAVCCKeyframeWithoutScreenCapture() throws {
+        let ready = expectation(description: "Android keyframe")
+        let stream = PortableStream(display: 0, audio: false) { message in
+            guard case .video(let frame) = message else { return }
+            XCTAssertEqual(frame.width, 320)
+            XCTAssertEqual(frame.height, 240)
+            XCTAssertTrue(frame.isKeyframe)
+            XCTAssertEqual(frame.sps.first.map { $0 & 31 }, 7)
+            XCTAssertEqual(frame.pps.first.map { $0 & 31 }, 8)
+            ready.fulfill()
+        }
+        defer { stream.stop() }
+        try stream.prepare(width: 320, height: 240, profile: .balanced)
+        var pixel: CVPixelBuffer?
+        let options = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, options, &pixel), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixel)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        for i in 0..<2 {
+            memset(CVPixelBufferGetBaseAddressOfPlane(buffer, i), 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, i)*CVPixelBufferGetHeightOfPlane(buffer, i))
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        stream.encode(buffer, timestamp: .zero, duration: CMTime(value: 1, timescale: 60))
+        stream.flush()
+        wait(for: [ready], timeout: 5)
+    }
+
+    #if DEBUG
+    func testDeviceRefreshCountdown() throws {
+        let state = try JSONDecoder().decode(RefreshState.self, from: Data(#"{"devices":{"id":{"kind":"iPad","status":"Installed and signed","expires":90000}}}"#.utf8))
+        let record = try XCTUnwrap(state.devices["id"])
+        XCTAssertEqual(record.countdown(at: Date(timeIntervalSince1970: 0)), "1d 1h left")
+        XCTAssertEqual(record.countdown(at: Date(timeIntervalSince1970: 89990)), "1h left")
+        XCTAssertEqual(record.countdown(at: Date(timeIntervalSince1970: 90000)), "Expired")
+        XCTAssertEqual(RefreshState.Record(kind: "iPad", expires: nil, status: "").countdown(at: .now), "Awaiting first install")
+    }
+    #endif
+
+    func testTabletControlValidatesAndDeduplicatesBeforeCreatingDisplay() async {
+        let controls = MacControls()
+        let invalid = MacControlRequest(action: .tabletDesktop(.init(width: 0, height: 1234)))
+        let rejected = await controls.perform(invalid, createTabletDesktop: { _ in XCTFail("Invalid size reached the provider") })
+        XCTAssertNotNil(rejected.error)
+        let size = TabletDesktop(width: 2316, height: 1512)
+        let request = MacControlRequest(action: .tabletDesktop(size))
+        let accepted = await controls.perform(request, createTabletDesktop: { received in XCTAssertEqual(received, size) })
+        XCTAssertNil(accepted.error)
+        let replay = await controls.perform(request, createTabletDesktop: { _ in XCTFail("Duplicate display") })
+        XCTAssertEqual(accepted, replay)
+    }
+
+    func testAwayPairingRepairsAnIncompleteDirectoryAndPreservesACompletePair() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("Remote")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data([8]).write(to: directory.appendingPathComponent("mac.json"))
+        let savedMac = directory.appendingPathComponent("mac.json")
+        let savedPhone = directory.appendingPathComponent("phone.json")
+        let mac = Data(#"{"key":[1],"expected":"phone"}"#.utf8)
+        let phone = Data(#"{"key":[2],"expected":"mac"}"#.utf8)
+        try await AwayAccessHost.ensurePairing(in: directory) { staging in
+            XCTAssertNotEqual(staging, directory)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            try mac.write(to: staging.appendingPathComponent("mac.json"))
+            try phone.write(to: staging.appendingPathComponent("phone.json"))
+        }
+        XCTAssertEqual(try Data(contentsOf: savedMac), mac)
+        XCTAssertEqual(try Data(contentsOf: savedPhone), phone)
+        try await AwayAccessHost.ensurePairing(in: directory) { _ in XCTFail("A complete pair must be preserved") }
+    }
+
+    func testFailedAwayPairingLeavesTheExistingDirectoryIntact() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let savedMac = root.appendingPathComponent("mac.json")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data([8]).write(to: savedMac)
+        do {
+            try await AwayAccessHost.ensurePairing(in: root) { staging in
+                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+            }
+            XCTFail("Expected incomplete generation to fail")
+        } catch {
+            XCTAssertEqual(try Data(contentsOf: savedMac), Data([8]))
+        }
+    }
+
+    func testStopInvalidatesADesktopRestartWaitingForShutdown() async throws {
+        let suite = "desktop-restart-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let waiting = expectation(description: "Restart is waiting for the old desktop to stop")
+        var finish: CheckedContinuation<Void, Never>?
+        let desktop = DesktopHost(defaults: defaults, finishProcesses: { _ in
+            guard finish == nil else { return }
+            await withCheckedContinuation { finish = $0; waiting.fulfill() }
+        })
+        desktop.setEnabled(false)
+        let restart = Task { await desktop.restart() }
+        await fulfillment(of: [waiting], timeout: 2)
+        desktop.stop()
+        finish?.resume()
+        await restart.value
+        XCTAssertFalse(desktop.desktopEnabled)
+        XCTAssertFalse(desktop.running)
+        XCTAssertEqual(desktop.status, "Desktop is off")
+    }
+
+    func testDesktopStartupPreservesExplicitlyDisabledPreference() async throws {
+        let suite = "desktop-disabled-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(DesktopHost(defaults: defaults).desktopEnabled)
+        DesktopHost(defaults: defaults).setEnabled(false)
+        let reopened = DesktopHost(defaults: defaults)
+        await reopened.start()
+        XCTAssertFalse(reopened.desktopEnabled)
+        XCTAssertFalse(reopened.starting)
+        XCTAssertEqual(reopened.status, "Desktop is off")
+    }
+
     func testConnectionHealthControlHasAVisibleSize() throws {
         let controller = MacDesktopWindow(engine: RecordingMacEngine(), name: "Fixture", size: .init(width: 1280, height: 720))
         controller.configureHealth {

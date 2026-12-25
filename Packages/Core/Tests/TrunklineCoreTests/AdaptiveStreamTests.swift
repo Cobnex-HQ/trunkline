@@ -2,6 +2,16 @@ import XCTest
 @testable import TrunklineCore
 
 final class AdaptiveStreamTests: XCTestCase {
+    func testSustainedSevereLossCutsBitrateAcrossConsecutiveWindows() {
+        var policy = AdaptiveStreamPolicy(maximumKbps: 20_000)
+        XCTAssertNil(policy.observe(loss: 0.15, sampleTime: 1, now: 1))
+        XCTAssertEqual(policy.observe(loss: 0.15, sampleTime: 3, now: 3), 10_000)
+        XCTAssertNil(policy.observe(loss: 0.15, sampleTime: 5, now: 5))
+        XCTAssertEqual(policy.observe(loss: 0.15, sampleTime: 7, now: 7), 5_000)
+        XCTAssertNil(policy.observe(loss: 0, sampleTime: 9, now: 9))
+        XCTAssertEqual(policy.currentKbps, 5_000)
+    }
+
     func testLossReducesBitrateAndSustainedRecoveryRestoresIt() {
         var policy = AdaptiveStreamPolicy(maximumKbps: 8000)
         XCTAssertNil(policy.observe(loss: 0.1, sampleTime: 1, now: 1))
@@ -14,8 +24,8 @@ final class AdaptiveStreamTests: XCTestCase {
     }
     func testStaleDuplicateInvalidAndSparseSamplesCannotRaiseQuality() {
         var policy = AdaptiveStreamPolicy(maximumKbps: 4000)
-        _ = policy.observe(loss: 0.2, sampleTime: 1, now: 1)
-        XCTAssertEqual(policy.observe(loss: 0.2, sampleTime: 3, now: 3), 2800)
+        _ = policy.observe(loss: 0.08, sampleTime: 1, now: 1)
+        XCTAssertEqual(policy.observe(loss: 0.08, sampleTime: 3, now: 3), 2800)
         XCTAssertNil(policy.observe(loss: 0, sampleTime: 3, now: 3))
         XCTAssertNil(policy.observe(loss: 0, sampleTime: 4, now: 20))
         XCTAssertNil(policy.observe(loss: .nan, sampleTime: 21, now: 21))

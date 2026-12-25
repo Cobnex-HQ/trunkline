@@ -1,4 +1,5 @@
 #import "TrunklineStream.h"
+#import "TrunklineDesktopHTTPManager.h"
 #import "TrunklineStreamKeyboard.h"
 #import "Moonlight-Swift.h"
 #import "PairManager.h"
@@ -9,26 +10,60 @@
 #import "TemporaryApp.h"
 #import "DataManager.h"
 #import <Limelight.h>
+#import <Security/Security.h>
+#import <os/log.h>
 #define SDL_MAIN_HANDLED
 #import <SDL.h>
 
 // Bind the pending Sunshine request to a random token carried separately in
 // the authenticated companion channel, without changing the vendor sources.
-@interface TrunklinePairingHttpManager : HttpManager
-@property(nonatomic, copy) NSString *pairingName;
-- (void)cancelPendingRequests;
-@end
-@implementation TrunklinePairingHttpManager {
+@implementation TrunklineDesktopHTTPManager {
     NSMutableSet<NSURLSession *> *_sessions;
+    NSMutableSet<NSURLSession *> *_certificateChanges;
+    NSData *_pinnedCertificate;
     BOOL _stopped;
+}
+- (instancetype)initWithAddress:(NSString *)address httpsPort:(unsigned short)port serverCert:(NSData *)certificate {
+    self = [super initWithAddress:address httpsPort:port serverCert:certificate];
+    if (self) _pinnedCertificate = [certificate copy];
+    return self;
+}
+- (void)setServerCert:(NSData *)certificate {
+    [super setServerCert:certificate];
+    @synchronized (self) { _pinnedCertificate = [certificate copy]; }
+}
+- (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))completion {
+    if (![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        [super URLSession:session didReceiveChallenge:challenge completionHandler:completion];
+        return;
+    }
+    SecTrustRef trust = challenge.protectionSpace.serverTrust;
+    NSArray *chain = trust ? CFBridgingRelease(SecTrustCopyCertificateChain(trust)) : nil;
+    SecCertificateRef leaf = (__bridge SecCertificateRef)chain.firstObject;
+    NSData *certificate = leaf ? CFBridgingRelease(SecCertificateCopyData(leaf)) : nil;
+    BOOL matches;
+    @synchronized (self) {
+        matches = certificate != nil && _pinnedCertificate != nil && [_pinnedCertificate isEqualToData:certificate];
+        if (!matches && _pinnedCertificate && [_sessions containsObject:session]) {
+            if (!_certificateChanges) _certificateChanges = [NSMutableSet new];
+            [_certificateChanges addObject:session];
+        }
+    }
+    if (matches) completion(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
+    else completion(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completion {
+    completion(nil);
 }
 - (void)cancelPendingRequests {
     NSArray<NSURLSession *> *sessions;
     @synchronized (self) { _stopped = YES; sessions = _sessions.allObjects; }
     for (NSURLSession *session in sessions) [session invalidateAndCancel];
 }
-// Preserve the pinned engine's request/fallback semantics and inherited TLS
-// challenge handler, while owning session lifetime so Cancel stops network I/O.
+// Own session lifetime so Cancel stops network I/O.
 - (void)executeRequestSynchronously:(HttpRequest *)request {
     NSURLSession *session;
     NSURLSessionDataTask *task;
@@ -61,9 +96,16 @@
     [session invalidateAndCancel];
     @synchronized (self) {
         [_sessions removeObject:session];
+        BOOL certificateChanged = [_certificateChanges containsObject:session];
+        [_certificateChanges removeObject:session];
         if (_stopped) {
             request.response.statusCode = NSURLErrorCancelled;
             request.response.statusMessage = @"Desktop request cancelled.";
+            return;
+        }
+        if (certificateChanged) {
+            request.response.statusCode = TrunklineDesktopCertificateChanged;
+            request.response.statusMessage = @"The Mac’s desktop certificate changed. Pair again to verify it.";
             return;
         }
     }
@@ -79,10 +121,7 @@
         request.response.statusCode = responseError.code;
         request.response.statusMessage = responseError.localizedDescription;
     }
-    // Fallback is supplied only by the engine's server-information request.
-    // Certificate failures on app listing/launch never downgrade to HTTP.
-    if (request.fallbackRequest && ((!responseError && request.response.statusCode == request.fallbackError) ||
-                                   responseError.code == NSURLErrorServerCertificateUntrusted)) {
+    if (request.fallbackRequest && !responseError && request.response.statusCode == request.fallbackError) {
         request.request = request.fallbackRequest;
         request.fallbackRequest = nil; request.fallbackError = 0;
         [self executeRequestSynchronously:request];
@@ -100,8 +139,12 @@
 }
 @end
 
-@interface ElephantStreamController : StreamFrameViewController
+@interface ElephantStreamController : StreamFrameViewController <TrunklineDesktopLaunchFailureHandling>
 @property(nonatomic, copy) void (^onClose)(void);
+@property(nonatomic, copy) void (^firstFrame)(void);
+@property(nonatomic, copy) void (^retryableFailure)(NSString *, BOOL);
+@property(nonatomic, copy) void (^launchFailure)(NSString *, BOOL);
+@property(nonatomic) BOOL managesRecovery;
 @property(nonatomic, copy) void (^workspaceAction)(NSString *);
 @property(nonatomic, strong) TrunklineViewportCoordinator *viewport;
 - (void)showKeyboard;
@@ -132,8 +175,8 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
 @implementation TrunklineStream {
     NSOperationQueue *_queue;
     TemporaryHost *_host;
-    TrunklinePairingHttpManager *_manager;
-    TrunklinePairingHttpManager *_loadingManager;
+    TrunklineDesktopHTTPManager *_manager;
+    TrunklineDesktopHTTPManager *_loadingManager;
     NSUInteger _loadGeneration;
     PairManager *_pairing;
     BOOL _cancelled;
@@ -148,9 +191,9 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
     }
     return self;
 }
-- (void)loadHost:(NSString *)address certificate:(NSData *)certificate completion:(void (^)(NSArray<NSDictionary<NSString *, NSString *> *> * _Nullable, NSString * _Nullable, BOOL))completion {
+- (void)loadHost:(NSString *)address certificate:(NSData *)certificate completion:(void (^)(NSArray<NSDictionary<NSString *, NSString *> *> * _Nullable, NSString * _Nullable, TrunklineDesktopDiscoveryFailure))completion {
     NSUInteger generation;
-    TrunklinePairingHttpManager *previous;
+    TrunklineDesktopHTTPManager *previous;
     @synchronized (self) {
         if (_cancelled) return;
         generation = ++_loadGeneration;
@@ -163,7 +206,7 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
         [CryptoManager generateKeyPairUsingSSL];
         TemporaryHost *host = [TemporaryHost new];
         host.activeAddress = address; host.serverCert = certificate;
-        TrunklinePairingHttpManager *manager = [[TrunklinePairingHttpManager alloc] initWithHost:host];
+        TrunklineDesktopHTTPManager *manager = [[TrunklineDesktopHTTPManager alloc] initWithHost:host];
         manager.pairingName = [@"Trunkline-" stringByAppendingString:self.pairingToken];
         @synchronized (self) {
             if (self->_cancelled || self->_loadGeneration != generation) return;
@@ -176,7 +219,7 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
                 if (!self->_cancelled && self->_loadGeneration == generation) {
                     self->_loadingManager = nil;
                     completion(nil, info.statusMessage ?: @"Trunkline Desktop is unreachable. Start Desktop on the Mac.",
-                               TrunklineCanRetryDiscovery(info.statusCode));
+                               TrunklineCanRetryDiscovery(info.statusCode) ? TrunklineDesktopDiscoveryFailureRetryable : TrunklineDesktopDiscoveryFailureOther);
                 }
             });
             return;
@@ -185,7 +228,7 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
         // Discovery is unauthenticated. Application listing and launch require the paired certificate.
         if (!certificate) {
             dispatch_async(dispatch_get_main_queue(), ^{ if (!self->_cancelled && self->_loadGeneration == generation) {
-                self->_loadingManager = nil; self->_host = host; self->_manager = manager; completion(@[], nil, NO);
+                self->_loadingManager = nil; self->_host = host; self->_manager = manager; completion(@[], nil, TrunklineDesktopDiscoveryFailureNone);
             } });
             return;
         }
@@ -200,11 +243,16 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
             if (!self->_cancelled && self->_loadGeneration == generation) {
                 self->_loadingManager = nil; self->_host = host; self->_manager = manager;
                 NSString *error = nil;
+                TrunklineDesktopDiscoveryFailure failure = TrunklineDesktopDiscoveryFailureNone;
                 if (![list isStatusOk]) {
-                    error = list.statusCode == 401 || list.statusCode == 403 ? @"Desktop pairing is no longer accepted. Check paired devices in Trunkline on your Mac."
+                    BOOL changed = list.statusCode == TrunklineDesktopCertificateChanged;
+                    BOOL rejected = TrunklineDesktopPairingWasRejected(list.statusCode);
+                    error = changed ? list.statusMessage : rejected ? @"Desktop pairing is no longer accepted. Pair again to open your desktop."
                         : list.statusMessage ?: @"Could not load the desktop. Check the connection and retry.";
+                    failure = rejected ? TrunklineDesktopDiscoveryFailurePairingRejected :
+                        (TrunklineCanRetryDiscovery(list.statusCode) ? TrunklineDesktopDiscoveryFailureRetryable : TrunklineDesktopDiscoveryFailureOther);
                 }
-                completion([list isStatusOk] ? apps : nil, error, TrunklineCanRetryDiscovery(list.statusCode));
+                completion([list isStatusOk] ? apps : nil, error, failure);
             }
         });
     }];
@@ -240,7 +288,12 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
 }
 - (UIViewController *)streamControllerWithConfig:(StreamConfiguration *)config close:(void (^)(void))close workspaceAction:(void (^)(NSString *))workspaceAction {
     ElephantStreamController *controller = [ElephantStreamController new];
-    controller.streamConfig = config; controller.onClose = close; controller.workspaceAction = workspaceAction; return controller;
+    controller.streamConfig = config; controller.onClose = close; controller.workspaceAction = workspaceAction;
+    controller.firstFrame = self.firstFrame;
+    controller.retryableFailure = self.retryableFailure;
+    controller.launchFailure = self.launchFailure;
+    controller.managesRecovery = self.retryableFailure != nil;
+    return controller;
 }
 - (void)showKeyboardInController:(UIViewController *)controller {
     if ([controller isKindOfClass:ElephantStreamController.class]) [(ElephantStreamController *)controller showKeyboard];
@@ -275,17 +328,74 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
     if (bytes.length > 0 && bytes.length <= 65536) LiSendUtf8TextEvent(bytes.bytes, (unsigned int)bytes.length);
 }
 - (void)cancel {
-    TrunklinePairingHttpManager *loading;
+    TrunklineDesktopHTTPManager *loading;
     @synchronized (self) { _cancelled = YES; ++_loadGeneration; loading = _loadingManager; _loadingManager = nil; }
     [loading cancelPendingRequests]; [_manager cancelPendingRequests];
-    [_pairing cancel]; [_queue cancelAllOperations]; self.pairingCode = nil; self.paired = nil; self.failed = nil;
+    [_pairing cancel]; [_queue cancelAllOperations]; self.pairingCode = nil; self.paired = nil; self.failed = nil; self.launchFailure = nil;
 }
 @end
 
 @interface StreamFrameViewController (ElephantLifecycle)
 - (void)returnToMainFrame;
+- (void)applicationDidBecomeActive:(NSNotification *)notification;
 @end
 @implementation ElephantStreamController
+- (void)launchFailed:(NSString *)message {
+    [self desktopLaunchFailed:message pairingRejected:NO];
+}
+- (void)desktopLaunchFailed:(NSString *)message pairingRejected:(BOOL)pairingRejected {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        void (^failure)(NSString *, BOOL) = self.launchFailure;
+        if (!failure) {
+            if (!self.managesRecovery) [super launchFailed:message];
+            return;
+        }
+        self.launchFailure = nil;
+        self.onClose = nil; self.firstFrame = nil; self.retryableFailure = nil;
+        failure(message.length ? message : @"Could not open your Mac desktop.", pairingRejected);
+    });
+}
+static BOOL TrunklineIsTransientStreamError(int errorCode) {
+    switch (errorCode) {
+        case ETIMEDOUT: case ECONNREFUSED: case ECONNRESET: case ECONNABORTED:
+        case ENETDOWN: case ENETRESET: case ENETUNREACH: case EHOSTDOWN: case EHOSTUNREACH: case EPIPE:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+- (void)retryAfterStreamFailure:(NSString *)message videoStalled:(BOOL)videoStalled {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        void (^retry)(NSString *, BOOL) = self.retryableFailure;
+        self.retryableFailure = nil;
+        if (!retry) return;
+        self.onClose = nil;
+        self.firstFrame = nil;
+        retry(message, videoStalled);
+    });
+}
+
+- (void)stageFailed:(const char *)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
+    if (self.managesRecovery && (portTestFlags & ML_PORT_FLAG_TCP_48010) &&
+        (errorCode == -1 || TrunklineIsTransientStreamError(errorCode))) {
+        [self retryAfterStreamFailure:@"The desktop handshake could not reach the Mac." videoStalled:NO];
+        return;
+    }
+    [super stageFailed:stageName withError:errorCode portTestFlags:portTestFlags];
+}
+
+- (void)connectionTerminated:(int)errorCode {
+    BOOL videoStalled = errorCode == ML_ERROR_NO_VIDEO_TRAFFIC || errorCode == ML_ERROR_NO_VIDEO_FRAME ||
+                        errorCode == ML_ERROR_UNEXPECTED_EARLY_TERMINATION;
+    if (self.managesRecovery && (videoStalled || errorCode == -1 || TrunklineIsTransientStreamError(errorCode))) {
+        os_log_info(OS_LOG_DEFAULT, "Trunkline is retrying desktop stream termination (%{public}d)", errorCode);
+        [self retryAfterStreamFailure:@"The desktop stream was interrupted." videoStalled:videoStalled];
+        return;
+    }
+    [super connectionTerminated:errorCode];
+}
+
 - (void)presentViewController:(UIViewController *)controller animated:(BOOL)animated completion:(void (^)(void))completion {
     if ([controller isKindOfClass:UIAlertController.class]) {
         UIAlertController *alert = (UIAlertController *)controller;
@@ -323,10 +433,38 @@ static BOOL TrunklineCanRetryDiscovery(NSInteger status) {
     [self.viewport changeZoom:factor];
 }
 - (void)willMoveToParentViewController:(UIViewController *)parent {
-    if (!parent) { [super returnToMainFrame]; self.onClose = nil; self.workspaceAction = nil; self.viewport.workspaceAction = nil; }
+    if (!parent) {
+        [super returnToMainFrame];
+        self.onClose = nil; self.firstFrame = nil; self.retryableFailure = nil; self.launchFailure = nil;
+        self.workspaceAction = nil; self.viewport.workspaceAction = nil;
+    }
     [super willMoveToParentViewController:parent];
 }
-- (void)returnToMainFrame { [super returnToMainFrame]; if (self.onClose) self.onClose(); }
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+    // The companion session owns the short background grace period.
+    if (self.isViewLoaded) self.view.hidden = YES;
+}
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    [super applicationDidBecomeActive:notification];
+    if (self.isViewLoaded) self.view.hidden = NO;
+}
+- (void)videoContentShown {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self videoContentShown]; });
+        return;
+    }
+    [super videoContentShown];
+    void (^firstFrame)(void) = self.firstFrame;
+    self.firstFrame = nil;
+    if (firstFrame) firstFrame();
+}
+- (void)returnToMainFrame {
+    [super returnToMainFrame];
+    self.firstFrame = nil;
+    self.retryableFailure = nil;
+    self.launchFailure = nil;
+    if (self.onClose) self.onClose();
+}
 - (void)showKeyboard {
     // Use the stream's complete keyboard lifecycle, including handlers and dismissal.
     NSMutableArray<UIView *> *views = [NSMutableArray arrayWithObject:self.view];

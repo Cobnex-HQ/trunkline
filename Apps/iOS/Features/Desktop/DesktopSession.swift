@@ -10,6 +10,7 @@ final class DesktopSession: ObservableObject {
     @Published var apps: [Application] = []
     @Published var busy = false
     @Published var paired = false
+    @Published private(set) var needsRepair = false
     @Published var hostReady = false
     @Published var pin: String?
     @Published var error: String?
@@ -29,20 +30,28 @@ final class DesktopSession: ObservableObject {
     private let pairingTimeout: Duration
     private let discoveryRetryDelays: [Duration] = [.milliseconds(250), .seconds(1), .seconds(2), .seconds(4), .seconds(8), .seconds(15)]
     private var discoveryRetryCount = 0
+    private var streamRetryCount = 0
+    private var streamRetryDelay: Duration?
+    private var streamVisibleSince: TimeInterval?
+    private var recoveryBitrateKbps: Int?
     private var discovering = false
     private var deadline: Task<Void, Never>?
     private var operationID: UUID?
     private var address = ""
     private var certificateKey = ""
+    private var replacingPairing = false
     private var closed = false
     private var openRequested = false
+    private var prefetchedPairing: PairingDetails?
     private var restoringDesktop = false
     private var pendingLaunch: Application?
     private static let occupiedMessage = "A desktop is open in another window. Close that desktop before opening this one."
-    var canOpenDesktop: Bool { !busy || discovering }
+    var canOpenDesktop: Bool { !needsRepair && (!busy || discovering) }
     var awaitingOpen: Bool { address.isEmpty || busy }
+    var recoveringStream: Bool { streamRetryCount > 0 && busy && !presenting }
     private var approvePairing: ((DesktopPairRequest) -> Void)?
     var display = DesktopDisplay.fallback
+    var usesTabletDisplay = false
     init(discoveryTimeout: Duration = .seconds(15), pairingTimeout: Duration = .seconds(30),
          readCertificate: @escaping (String) -> Data? = { SecretStore.read($0) },
          engineFactory: @escaping () -> TrunklineStream = { TrunklineStream() }) {
@@ -62,16 +71,45 @@ final class DesktopSession: ObservableObject {
         guard let preferenceID else { return }
         preferences.update(preferenceID) { $0[keyPath: key] = value }
     }
-    func open(pairingLink: String, automaticallyOpen: Bool = false, approvePairing: @escaping (DesktopPairRequest) -> Void) {
+    @discardableResult
+    func prepareWhileAuthenticating(_ pairing: PairingDetails) -> Bool {
+        guard address.isEmpty, readCertificate(DesktopTrustKey.current(pairing)) != nil else { return false }
+        prefetchedPairing = pairing
+        configureEndpoint(pairing)
+        refresh()
+        return true
+    }
+    private func configureEndpoint(_ pairing: PairingDetails) {
+        address = pairing.host.contains(":") ? "[\(pairing.host)]:47989" : "\(pairing.host):47989"
+        certificateKey = DesktopTrustKey.current(pairing)
+    }
+    func open(pairingLink: String, savedPairingLink: String? = nil, automaticallyOpen: Bool = false,
+              approvePairing: @escaping (DesktopPairRequest) -> Void) {
+        if let prefetchedPairing, (try? PairingDetails.parse(pairingLink)) == prefetchedPairing {
+            self.prefetchedPairing = nil
+            self.approvePairing = approvePairing
+            bindEngineCallbacks()
+            restoringDesktop = automaticallyOpen
+            if automaticallyOpen { openDesktop() }
+            else if !hostReady { refresh() }
+            return
+        }
         guard address.isEmpty else { return }
         openRequested = automaticallyOpen
         restoringDesktop = automaticallyOpen
         do {
             let pairing = try PairingDetails.parse(pairingLink)
-            address = pairing.host.contains(":") ? "[\(pairing.host)]:47989" : "\(pairing.host):47989"
-            certificateKey = DesktopTrustKey.current(pairing)
-            if readCertificate(certificateKey) == nil, let certificate = readCertificate(DesktopTrustKey.legacy(pairing)) {
-                try SecretStore.write(certificate, key: certificateKey)
+            configureEndpoint(pairing)
+            if readCertificate(certificateKey) == nil {
+                let legacy = readCertificate(DesktopTrustKey.legacy(pairing))
+                let saved = savedPairingLink.flatMap { try? PairingDetails.parse($0) }
+                let savedCertificate = saved.flatMap { original in
+                    original.fingerprint == pairing.fingerprint && original.host != pairing.host
+                        ? readCertificate(DesktopTrustKey.legacy(original)) : nil
+                }
+                if let certificate = legacy ?? savedCertificate {
+                    try SecretStore.write(certificate, key: certificateKey)
+                }
             }
             self.approvePairing = approvePairing
             bindEngineCallbacks()
@@ -90,25 +128,41 @@ final class DesktopSession: ObservableObject {
             guard let self, let engine, self.engine === engine, !self.closed else { return }
             self.stopDeadline()
             self.pin = nil; self.busy = false
-            do { try SecretStore.write(certificate, key: self.certificateKey); self.refresh() }
+            do {
+                try SecretStore.write(certificate, key: self.certificateKey)
+                self.replacingPairing = false
+                self.refresh()
+            }
             catch { self.openRequested = false; self.error = error.localizedDescription }
         }
         engine.failed = { [weak self, weak engine] message in
             guard let self, let engine, self.engine === engine, !self.closed else { return }
             self.resetPreparation(error: message)
         }
+        engine.launchFailure = { [weak self, weak engine] message, pairingRejected in
+            guard let self, let engine, self.engine === engine, !self.closed, self.presenting else { return }
+            self.presenting = false
+            self.hostReady = false
+            self.apps = []
+            if pairingRejected { self.needsRepair = true; self.paired = false }
+            self.error = message
+        }
     }
     func refresh() {
-        guard !busy, !closed, !presenting, !address.isEmpty else { return }
+        guard !busy, !closed, !presenting, !needsRepair, !address.isEmpty else { return }
         discovering = true; busy = true; error = nil
         let id = armDeadline(discoveryTimeout, message: "Desktop didn’t respond. Check that Desktop is running on your Mac, then retry.")
         let engine = self.engine
-        let certificate = readCertificate(certificateKey)
+        let certificate = replacingPairing ? nil : readCertificate(certificateKey)
         paired = certificate != nil
-        engine.loadHost(address, certificate: certificate) { [weak self, weak engine] applications, error, retryable in
+        engine.loadHost(address, certificate: certificate) { [weak self, weak engine] applications, error, failure in
             Task { @MainActor in
                 guard let self, let engine, !self.closed, self.engine === engine, self.operationID == id else { return }
-                if let error { self.discoveryFailed(error, retryable: retryable); return }
+                if let error {
+                    if failure == .pairingRejected { self.needsRepair = true; self.paired = false }
+                    self.discoveryFailed(error, retryable: failure == .retryable)
+                    return
+                }
                 self.stopDeadline(); self.discovering = false; self.busy = false
                 self.discoveryRetryCount = 0
                 #if DEBUG
@@ -124,8 +178,9 @@ final class DesktopSession: ObservableObject {
         }
     }
 
-    func openDesktop() {
+    func openDesktop(resetRecovery: Bool = false) {
         guard canOpenDesktop, !closed else { return }
+        if resetRecovery { streamRetryCount = 0; recoveryBitrateKbps = nil }
         openRequested = true
         if busy { return }
         if !hostReady { refresh() }
@@ -133,6 +188,13 @@ final class DesktopSession: ObservableObject {
         else if let desktop = apps.first(where: { $0.name == "Desktop" }) {
             openRequested = false; launch(desktop)
         } else { openRequested = false; error = "No Desktop is available. Restart desktop in the Mac app, then retry." }
+    }
+    func repairPairing() {
+        guard needsRepair, !busy, !closed else { return }
+        resetPreparation(error: nil)
+        needsRepair = false
+        replacingPairing = true
+        openDesktop(resetRecovery: true)
     }
     func pair() {
         guard !busy, !closed, hostReady else { return }; busy = true; error = nil
@@ -148,6 +210,8 @@ final class DesktopSession: ObservableObject {
         stopDeadline(); replaceEngine()
         discovering = false; discoveryRetryCount = 0
         restoringDesktop = false; pendingLaunch = nil
+        streamRetryDelay = nil; streamRetryCount = 0; streamVisibleSince = nil
+        recoveryBitrateKbps = nil
         busy = false; pin = nil; hostReady = false; openRequested = false; apps = []
         self.error = error
     }
@@ -200,19 +264,21 @@ final class DesktopSession: ObservableObject {
             return
         }
         restoringDesktop = false
-        let geometry = DesktopStreamGeometry.size(
-            maximumWidth: profile.maximumWidth,
-            displayWidth: display.width,
-            displayHeight: display.height
-        )
+        let geometry = DesktopStreamGeometry.streamSize(for: display, profile: profile, tablet: usesTabletDisplay)
         let fps = StreamFrameRatePolicy.targetFramesPerSecond(
             for: profile,
             preStreamDisplayMaximum: UIScreen.main.maximumFramesPerSecond
         )
+        let recoveringVideo = adaptiveQuality && recoveryBitrateKbps != nil
+        let profileKbps = profile.bitrate / 1000
+        let bitrate = recoveringVideo ? min(recoveryBitrateKbps ?? profileKbps, profileKbps) : profileKbps
+        let frameRate = recoveringVideo ? min(fps, 30) : fps
         guard let config = engine.configuration(forApp: application.id, title: application.name,
-            width: Int32(geometry.width), height: Int32(geometry.height), fps: Int32(fps), bitrate: Int32(profile.bitrate / 1000), directTouch: inputMode.usesAbsolutePointer, framePacing: pacing.usesFramePacing, stats: stats) else {
+            width: Int32(geometry.width), height: Int32(geometry.height), fps: Int32(frameRate), bitrate: Int32(bitrate),
+            directTouch: inputMode.usesAbsolutePointer, framePacing: pacing.usesFramePacing, stats: stats) else {
             error = "Refresh your desktop connection before starting the desktop."; return
         }
+        streamVisibleSince = nil
         stream = config; presenting = true
     }
     func streamBecameAvailable() {
@@ -225,9 +291,49 @@ final class DesktopSession: ObservableObject {
         presenting = false
         error = "The desktop stream ended."
     }
+    func streamDidShowFirstFrame() {
+        if presenting, streamVisibleSince == nil { streamVisibleSince = ProcessInfo.processInfo.systemUptime }
+    }
+    func streamFailed(_ message: String, videoStalled: Bool = false, appliedKbps: Int? = nil) {
+        guard presenting, !closed else { return }
+        presenting = false
+        if let streamVisibleSince, ProcessInfo.processInfo.systemUptime - streamVisibleSince >= 10 {
+            streamRetryCount = 0
+        }
+        guard streamRetryCount < discoveryRetryDelays.count else {
+            error = message
+            return
+        }
+        if videoStalled, adaptiveQuality {
+            let profileKbps = profile.bitrate / 1000
+            let configured = min(recoveryBitrateKbps ?? profileKbps, profileKbps)
+            let current = appliedKbps.flatMap { $0 > 0 ? min($0, configured) : nil } ?? configured
+            recoveryBitrateKbps = max(1000, current / 2)
+        }
+        streamRetryDelay = discoveryRetryDelays[streamRetryCount]
+        streamRetryCount += 1
+        error = nil
+        busy = true
+    }
+    func streamDismissed() {
+        stream = nil
+        guard let delay = streamRetryDelay, !closed else { return }
+        streamRetryDelay = nil
+        stopDeadline()
+        deadline = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !self.closed else { return }
+            self.busy = false
+            self.openRequested = true
+            self.restoringDesktop = true
+            self.refresh()
+        }
+    }
     func close() {
         closed = true; stopDeadline(); presenting = false; stream = nil; approvePairing = nil; engine.cancel()
         pendingLaunch = nil
+        streamRetryDelay = nil; streamRetryCount = 0; streamVisibleSince = nil
+        recoveryBitrateKbps = nil
         discovering = false; busy = false; pin = nil; hostReady = false; apps = []; openRequested = false
     }
 }
@@ -251,13 +357,51 @@ struct ConnectionLoadingView: View {
 
 struct DesktopView: View {
     @ObservedObject var model: ConnectionModel
-    @StateObject private var desktop = DesktopSession()
+    @StateObject private var desktop: DesktopSession
     @ObservedObject private var controls: ClientControls
-    init(model: ConnectionModel) { self.model = model; self.controls = model.controls }
+    let windowSize: CGSize
+    init(model: ConnectionModel, windowSize: CGSize = .zero) {
+        self.windowSize = windowSize
+        self.model = model; self.controls = model.controls
+        _desktop = StateObject(wrappedValue: model.preparedDesktop ?? DesktopSession())
+    }
     @Environment(\.scenePhase) private var scenePhase
     @State private var settings = false
     @State private var diagnostics = false
     @State private var disconnect = false
+    @Environment(\.displayScale) private var displayScale
+
+    private func applyDisplay(_ snapshot: MacControlSnapshot?) {
+        let selected = snapshot?.desktopDisplays?.selectedDisplay
+        desktop.usesTabletDisplay = selected != nil && selected?.id == snapshot?.tabletDisplayID
+        desktop.display = selected?.geometry ?? model.desktopDisplay
+    }
+
+    @ViewBuilder private var tabletDisplayControls: some View {
+        if UIDevice.current.userInterfaceIdiom == .pad, controls.snapshot?.supportsTabletDesktop == true {
+            if let size = TabletDesktop.fitting(points: windowSize, scale: displayScale) {
+                let selection = controls.snapshot?.desktopDisplays
+                let current = selection?.selectedDisplay
+                let matches = current?.id == controls.snapshot?.tabletDisplayID && current.map(size.matches) == true
+                if !matches {
+                    Button {
+                        controls.perform(.tabletDesktop(size))
+                    } label: {
+                        Label(controls.snapshot?.tabletDisplayID == nil ? "Create iPad display" : "Resize to this window",
+                              systemImage: "ipad")
+                    }
+                    .disabled(controls.pending != nil || controls.isRefreshing || desktop.busy || selection?.activeID != nil || controls.awaitingTabletRefresh)
+                }
+                Text(matches
+                     ? "iPad display · \(size.width) × \(size.height). Choose Local high for native resolution. Select a Mac display or disconnect to remove it."
+                     : "Adds a separate \(size.width) × \(size.height) desktop for this session. Mac windows stay on their original screen until you move them.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                Text("Enlarge this window to create an iPad display.").font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var showingOpening: Bool {
         model.wantsDesktopOpen && desktop.awaitingOpen && !desktop.presenting && desktop.error == nil && desktop.pin == nil
     }
@@ -274,7 +418,7 @@ struct DesktopView: View {
                                 Circle().fill(desktop.hostReady ? Color.green : Color.orange).frame(width: 5, height: 5)
                                 Text(desktop.hostReady ? "Ready" : desktop.busy ? "Preparing" : desktop.error == nil ? "Not connected" : "Unavailable")
                                 Text("·").foregroundStyle(.tertiary)
-                                Text(model.useAwayAccess ? "Away" : "Local Wi-Fi")
+                                Text(model.isUsingAwayAccess ? "Away" : "Local Wi-Fi")
                             }.font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
@@ -291,7 +435,7 @@ struct DesktopView: View {
                         }.frame(width: 64, height: 44)
                     }.padding(.vertical, 4)
                     Button {
-                        desktop.display = controls.snapshot?.desktopDisplays?.selectedDisplay?.geometry ?? model.desktopDisplay
+                        applyDisplay(controls.snapshot)
                         requestOpening()
                     } label: {
                         Label("Open desktop", systemImage: "arrow.up.right.square")
@@ -303,19 +447,35 @@ struct DesktopView: View {
                                     .opacity(desktop.busy ? 1 : 0)
                                     .accessibilityHidden(true)
                             }
-                    }.trunklineActionStyle(prominent: true).disabled(!desktop.canOpenDesktop || controls.pending != nil || controls.snapshot?.desktopDisplays?.switching == true)
+                    }.trunklineActionStyle(prominent: true).disabled(!desktop.canOpenDesktop || controls.pending != nil || controls.awaitingTabletRefresh || controls.snapshot?.desktopDisplays?.switching == true)
+                }
+                if model.portable.enabled, let pin = desktop.pin {
+                    TrunklineSection {
+                        Text("Enter this PIN on the host in Sunshine. Pairing grants separate desktop and input access.")
+                        Text(pin).font(.title.monospacedDigit())
+                    }
                 }
                 if let error = desktop.error {
-                    TrunklineSection { Text(error).foregroundStyle(.orange); Button("Retry", action: requestOpening).disabled(desktop.busy) }
+                    TrunklineSection {
+                        Text(error).foregroundStyle(.orange)
+                        if desktop.needsRepair {
+                            Button("Pair again") { model.requestDesktop(); desktop.repairPairing() }
+                        } else {
+                            Button("Retry", action: requestOpening).disabled(desktop.busy)
+                        }
+                    }
                 }
                 if controls.snapshot?.desktopDisplays?.isAvailable == true {
-                    TrunklineSection("Display") { DesktopDisplayMenu(controls: controls) }
+                    TrunklineSection("Display") {
+                        DesktopDisplayMenu(controls: controls)
+                        tabletDisplayControls
+                    }
                 }
                 TrunklineSection {
                     Picker("Input", selection: $desktop.inputMode) { ForEach(DesktopInputMode.allCases) { Text($0.title).tag($0) } }
                     Toggle("Adapt to network", isOn: $desktop.adaptiveQuality)
                     Picker("Quality limit", selection: $desktop.profile) { ForEach(StreamProfile.allCases) { Text($0.title).tag($0) } }
-                    LabeledContent("Connection", value: model.useAwayAccess ? "Direct · Away" : "Local Wi-Fi")
+                    LabeledContent("Connection", value: model.isUsingAwayAccess ? "Direct · Away" : "Local Wi-Fi")
                 } header: { Text("Stream") } footer: {
                     Text("Pinch to zoom. Use two fingers to pan when zoomed. Adaptive quality adjusts bandwidth up to your quality limit when the Mac supports it.")
                 }
@@ -339,20 +499,22 @@ struct DesktopView: View {
             .task {
                 if let id = model.selectedMacID { desktop.configurePreferences(macID: id, store: model.preferences) }
                 model.onDesktopError = { [weak desktop] message, token in desktop?.receivePairingFailure(message, token: token) }
-                desktop.display = model.desktopDisplay
+                applyDisplay(controls.snapshot)
                 desktop.open(pairingLink: model.sessionPairingLink.isEmpty ? model.pairingText : model.sessionPairingLink,
-                             automaticallyOpen: model.wantsDesktopOpen) { model.send(.pairDesktop($0)) }
+                             savedPairingLink: model.pairingText,
+                             automaticallyOpen: model.wantsDesktopOpen) {
+                    if !model.portable.enabled { model.send(.pairDesktop($0)) }
+                }
             }
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
-                    if !desktop.presenting { controls.refresh(automatically: true) }
+                    if !desktop.presenting && !model.portable.enabled { controls.refresh(automatically: true) }
                     do { try await Task.sleep(for: .seconds(5)) } catch { break }
                 }
             }
-            .onChange(of: controls.snapshot?.desktopDisplays) { _, selection in
-                desktop.display = selection?.selectedDisplay?.geometry ?? model.desktopDisplay
-            }
+            .onChange(of: controls.snapshot?.desktopDisplays) { _, _ in applyDisplay(controls.snapshot) }
+            .onChange(of: controls.snapshot?.tabletDisplayID) { _, _ in applyDisplay(controls.snapshot) }
             .onChange(of: scenePhase) { _, phase in if phase == .active && !desktop.presenting && desktop.pin == nil { desktop.refresh() } }
             .onChange(of: model.phase) { _, phase in if phase != .connected { desktop.close() } }
             .onChange(of: model.wantsDesktopOpen) { _, wanted in
@@ -361,12 +523,13 @@ struct DesktopView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("TrunklineDesktopStopped"))) { _ in
                 desktop.streamBecameAvailable()
             }
-            .onChange(of: model.desktopDisplay) { _, display in desktop.display = display }
+            .onChange(of: model.desktopDisplay) { _, _ in applyDisplay(controls.snapshot) }
             .confirmationDialog("Disconnect from your Mac?", isPresented: $disconnect, titleVisibility: .visible) {
                 Button("Disconnect", role: .destructive) { model.disconnect() }
             }
             .sheet(isPresented: $diagnostics) {
-                ConnectionDiagnosticsView(diagnostic: model.diagnostic, snapshot: controls.snapshot, refresh: { controls.refresh() })
+                ConnectionDiagnosticsView(diagnostic: model.diagnostic, snapshot: controls.snapshot, timing: model.startupTiming,
+                                          refresh: { controls.refresh() })
             }
             .sheet(isPresented: $settings) {
                 NavigationStack {
@@ -381,10 +544,17 @@ struct DesktopView: View {
                         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { settings = false } } }
                 }.presentationDetents([.medium, .large])
             }
-            .fullScreenCover(isPresented: $desktop.presenting, onDismiss: { desktop.stream = nil }) {
+            .fullScreenCover(isPresented: $desktop.presenting, onDismiss: desktop.streamDismissed) {
                 if let config = desktop.stream {
-                    DesktopScreen(engine: desktop.engine, config: config, model: model, adaptive: desktop.adaptiveQuality,
-                                  onStreamEnded: { desktop.streamEnded() }) {
+                    DesktopScreen(engine: desktop.engine, config: config, model: model, adaptive: desktop.adaptiveQuality, tablet: desktop.usesTabletDisplay,
+                                  onStreamEnded: { desktop.streamEnded() },
+                                  onRetryableFailure: { message, videoStalled in
+                                      if model.phase == .connected, model.wantsDesktopOpen {
+                                          let quality = controls.snapshot?.desktopQuality
+                                          let applied = quality?.isAvailable == true ? quality?.applied : nil
+                                          desktop.streamFailed(message, videoStalled: videoStalled, appliedKbps: applied)
+                                      } else { desktop.streamEnded() }
+                                  }, onFirstFrame: { desktop.streamDidShowFirstFrame() }) {
                         model.cancelDesktop()
                         desktop.presenting = false
                     }
@@ -394,14 +564,15 @@ struct DesktopView: View {
         .accessibilityHidden(showingOpening)
         .overlay {
             if showingOpening {
-                ConnectionLoadingView(message: "Opening your Mac desktop…", cancel: cancelOpening)
+                ConnectionLoadingView(message: desktop.recoveringStream ? "Reconnecting desktop…" : "Opening your Mac desktop…",
+                                      cancel: cancelOpening)
             }
         }
     }
 
     private func requestOpening() {
         model.requestDesktop()
-        desktop.openDesktop()
+        desktop.openDesktop(resetRecovery: true)
     }
     private func cancelOpening() {
         model.cancelDesktop()
@@ -413,8 +584,12 @@ private struct DesktopSurface: UIViewControllerRepresentable {
     let engine: TrunklineStream
     let config: StreamConfiguration
     let close: () -> Void
+    let firstFrame: () -> Void
+    let retryableFailure: (String, Bool) -> Void
     @Binding var controller: UIViewController?
     func makeUIViewController(context: Context) -> UIViewController {
+        engine.firstFrame = firstFrame
+        engine.retryableFailure = retryableFailure
         let view = engine.streamController(withConfig: config, close: close) { [weak engine] name in
             guard let engine, let action = DesktopWorkspaceAction(rawValue: name) else { return }
             action.perform(on: engine)
@@ -433,7 +608,10 @@ private struct DesktopScreen: View {
     let config: StreamConfiguration
     @ObservedObject var model: ConnectionModel
     var adaptive = true
+    var tablet = false
     var onStreamEnded: () -> Void = {}
+    var onRetryableFailure: (String, Bool) -> Void = { _, _ in }
+    var onFirstFrame: () -> Void = {}
     let close: () -> Void
     @StateObject private var quality = AdaptiveDesktopQuality()
     @SwiftUI.State private var healthVisible = false
@@ -492,12 +670,22 @@ private struct DesktopScreen: View {
                 }
                 .frame(maxWidth: .infinity).padding(.horizontal, 8).padding(.vertical, 4)
                 .background(.regularMaterial)
-            } else {
+            } else if !tablet {
                 Button { toolbarVisible = true } label: { Label("Controls", systemImage: "chevron.up").frame(minHeight: 44) }
                     .frame(maxWidth: .infinity).background(.regularMaterial)
             }
         }
         .background(.black)
+        .ignoresSafeArea(.container, edges: tablet && !toolbarVisible ? .all : [])
+        .overlay(alignment: .bottomTrailing) {
+            if tablet && !toolbarVisible {
+                Button { toolbarVisible = true } label: {
+                    Image(systemName: "chevron.up").frame(width: 44, height: 44)
+                        .background(.regularMaterial, in: Circle())
+                }.padding(8).accessibilityLabel("Show desktop controls")
+            }
+        }
+        .onAppear { if tablet { toolbarVisible = false } }
         #if DEBUG && targetEnvironment(simulator)
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("--ui-review"),
@@ -555,11 +743,17 @@ private struct DesktopScreen: View {
         if ProcessInfo.processInfo.arguments.contains("--ui-review") {
             ExternalDisplayReviewSurface(controller: $controller)
         } else {
-            DesktopSurface(engine: engine, config: config, close: onStreamEnded, controller: $controller)
+            measuredDesktopSurface
         }
         #else
-        DesktopSurface(engine: engine, config: config, close: onStreamEnded, controller: $controller)
+        measuredDesktopSurface
         #endif
+    }
+    private var measuredDesktopSurface: some View {
+        let record = model.firstDesktopFrameHandler()
+        return DesktopSurface(engine: engine, config: config, close: onStreamEnded,
+                              firstFrame: { record(); onFirstFrame() }, retryableFailure: onRetryableFailure,
+                              controller: $controller)
     }
     private func updateDisplayGeometry(_ snapshot: MacControlSnapshot?) {
         let selection = snapshot?.desktopDisplays

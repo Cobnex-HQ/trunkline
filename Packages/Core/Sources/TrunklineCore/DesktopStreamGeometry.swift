@@ -23,6 +23,17 @@ public enum DesktopStreamGeometry {
         }
     }
 
+    public static func streamSize(for display: DesktopDisplay, profile: StreamProfile, tablet: Bool) -> Size {
+        guard tablet, TabletDesktop(width: display.width, height: display.height).isValid else {
+            return size(maximumWidth: profile.maximumWidth, displayWidth: display.width, displayHeight: display.height)
+        }
+        // Never upscale the virtual desktop. Bound portrait streams by their long edge.
+        let long = max(display.width, display.height)
+        let limit = profile == .localHigh ? long : min(long, profile.maximumWidth)
+        let scaled = size(maximumWidth: limit, displayWidth: long, displayHeight: min(display.width, display.height))
+        return display.width >= display.height ? scaled : Size(width: scaled.height, height: scaled.width)
+    }
+
     public static func size(maximumWidth: Int, displayWidth: Int, displayHeight: Int) -> Size {
         guard maximumWidth > 1, displayWidth > 0, displayHeight > 0 else {
             return Size(width: maximumWidth, height: maximumWidth * 9 / 16)

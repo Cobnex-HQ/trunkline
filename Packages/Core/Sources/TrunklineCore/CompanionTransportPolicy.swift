@@ -1,12 +1,12 @@
 import Foundation
 
-/// Desktop video, audio and input belong exclusively to Sunshine/Moonlight.
-/// Legacy wire cases remain decodable so old clients can be rejected explicitly.
+/// Portable media is opt-in on an authenticated host channel only.
 public enum CompanionTransportPolicy {
-    public static func allows(_ message: WireMessage) -> Bool {
+    public static func allows(_ message: WireMessage, portable: Bool = false) -> Bool {
         switch message {
-        case .startStream, .stopStream, .requestKeyframe, .setAudioEnabled,
-             .video, .audio, .pointer, .scroll, .text, .key: return false
+        case .pointer, .scroll, .text, .key: return portable && message.isValidInput
+        case .stopStream, .requestKeyframe, .video, .audio: return portable
+        case .startStream, .setAudioEnabled: return false
         default: return true
         }
     }

@@ -67,10 +67,8 @@
         request.response.statusCode = responseError.code;
         request.response.statusMessage = responseError.localizedDescription;
     }
-    // Fallback is supplied only by the engine's server-information request.
-    // Certificate failures on app listing/launch never downgrade to HTTP.
-    if (request.fallbackRequest && ((!responseError && request.response.statusCode == request.fallbackError) ||
-                                   responseError.code == NSURLErrorServerCertificateUntrusted)) {
+    // Certificate failures never fall back to HTTP.
+    if (request.fallbackRequest && !responseError && request.response.statusCode == request.fallbackError) {
         request.request = request.fallbackRequest;
         request.fallbackRequest = nil; request.fallbackError = 0;
         [self executeRequestSynchronously:request];

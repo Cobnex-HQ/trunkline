@@ -185,6 +185,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var trueColors: [Attribute.Color:UIColor] = [:]
     var transparent = TTColor.transparent ()
     private var lastLayoutBounds: CGRect = .zero
+    private var lastKnownScrollOffset: CGFloat = 0
+    private var pausedHistoryOffset: CGFloat?
 
     // UITextInput support starts
     public lazy var tokenizer: UITextInputTokenizer = UITextInputStringTokenizer (textInput: self) // TerminalInputTokenizer()
@@ -267,6 +269,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         setupProgressBar()
         setupGestures ()
         setupAccessoryView ()
+        NotificationCenter.default.addObserver(self, selector: #selector(stopHardwareKeyRepeat),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
     }
 
     func setupDisplayUpdates ()
@@ -356,6 +360,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     public func updateUiClosed() {
+        stopHardwareKeyRepeat()
         self.link.invalidate()
     }
 
@@ -1049,7 +1054,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     var lineLeading: CGFloat = 0
 
     open func bufferActivated(source: Terminal) {
+        pausedHistoryOffset = nil
         updateScroller ()
+        followLatestOutput()
     }
 
     open func send(source: Terminal, data: ArraySlice<UInt8>) {
@@ -1143,20 +1150,47 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         // the reader was already at the bottom, including synchronized updates.
         let previous = contentOffset.y
         let oldBottom = bottomContentOffset
-        let following = previous >= oldBottom - 1
+        let following = followsLatestOutput(at: previous, bottom: oldBottom)
         let displayBuffer = terminal.displayBuffer
         let size = CGSize(width: CGFloat(displayBuffer.cols) * cellDimension.width,
                           height: CGFloat(displayBuffer.lines.count) * cellDimension.height)
         if contentSize != size { contentSize = size }
+        guard !isMovingThroughHistory else { return }
         let bottom = bottomContentOffset
-        setVerticalOffset(following ? bottom : min(max(0, previous), bottom))
+        let offset = following ? bottom : min(max(0, previous), bottom)
+        if pausedHistoryOffset != nil { pausedHistoryOffset = offset }
+        setVerticalOffset(offset)
     }
 
     private var bottomContentOffset: CGFloat { max(0, contentSize.height - bounds.height) }
+    private var isMovingThroughHistory: Bool { isTracking || isDragging || isDecelerating }
+
+    private func followsLatestOutput(at offset: CGFloat, bottom: CGFloat) -> Bool {
+        if let pausedHistoryOffset, abs(pausedHistoryOffset - offset) < 1 { return false }
+        pausedHistoryOffset = nil
+        return offset >= bottom - 1
+    }
 
     private func setVerticalOffset(_ y: CGFloat) {
-        let offset = CGPoint(x: 0, y: y)
+        let offset = CGPoint(x: contentOffset.x, y: y)
         if contentOffset != offset { contentOffset = offset }
+        if bounds.size == lastLayoutBounds.size { lastKnownScrollOffset = contentOffset.y }
+    }
+
+    public func followLatestOutput() {
+        pausedHistoryOffset = nil
+        setVerticalOffset(bottomContentOffset)
+    }
+
+    public func pageVisibleHistory(up: Bool) {
+        if terminal.isDisplayBufferAlternate {
+            send(up ? EscapeSequences.cmdPageUp : EscapeSequences.cmdPageDown)
+            return
+        }
+        let next = contentOffset.y + (up ? -1 : 1) * bounds.height * 0.8
+        pausedHistoryOffset = nil
+        setVerticalOffset(min(max(0, next), bottomContentOffset))
+        flashScrollIndicators()
     }
 
     var userScrolling = false
@@ -1207,11 +1241,18 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             // UIKit has already applied the new height. Comparing the old offset
             // with the new bottom incorrectly treats keyboard/rotation shrinkage
             // as a manual scroll and strands the live prompt below the viewport.
-            let previousHeight = max(currentBounds.height, lastLayoutBounds.height)
-            let following = currentBounds.minY >= max(0, contentSize.height - previousHeight) - 1
+            let previousHeight = lastLayoutBounds.height > 0 ? lastLayoutBounds.height : currentBounds.height
+            let wasClampedByExpansion = currentBounds.height > previousHeight &&
+                currentBounds.minY < lastKnownScrollOffset && currentBounds.minY >= bottomContentOffset - 1
+            let previousOffset = wasClampedByExpansion ? lastKnownScrollOffset : currentBounds.minY
+            let following = followsLatestOutput(at: previousOffset, bottom: max(0, contentSize.height - previousHeight))
             processSizeChange(newSize: currentBounds.size)
-            if following {
-                setVerticalOffset(bottomContentOffset)
+            if !isMovingThroughHistory {
+                let offset = following ? bottomContentOffset : min(max(0, previousOffset), bottomContentOffset)
+                // A larger viewport can place a history reader at its new bottom.
+                // Keep following paused until the reader scrolls or chooses Latest output.
+                pausedHistoryOffset = following ? nil : offset
+                setVerticalOffset(offset)
             }
             updateCursorPosition()
         }
@@ -1221,6 +1262,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
         }
 
         lastLayoutBounds = bounds
+        lastKnownScrollOffset = bounds.minY
     }
 
     // iOS Keyboard input
@@ -1256,7 +1298,9 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
 
     public var hasText: Bool {
-        return !textInputStorage.isEmpty
+        // The shell owns the editable line. UIKit must keep sending Delete
+        // even when its temporary input buffer has no text.
+        return true
     }
     func normalizedAutoPeriodReplacementText(_ text: String, oldText: Substring, rangeToReplace: TextRange) -> String? {
         if text == ". " && pendingAutoPeriodDeleteWasSpace {
@@ -1334,6 +1378,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
     func insertTextFromAccessory(_ text: String) {
         commitTextInput(text, applyModifiers: false)
+    }
+
+    public func pressTerminalReturn() {
+        insertTextFromAccessory("\n")
     }
 
     /*
@@ -1466,6 +1514,8 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     enum SendData {
         case text(String)
         case bytes([UInt8])
+        case backwardDelete
+        case historyPage(up: Bool)
     }
 
     func sendData (data: SendData?)
@@ -1475,6 +1525,10 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             self.send (b)
         case .text(let txt):
             self.send (txt: txt)
+        case .backwardDelete:
+            deleteBackward()
+        case .historyPage(let up):
+            pageVisibleHistory(up: up)
         default:
             break
         }
@@ -1496,9 +1550,7 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
             terminal.setTerminalFocus(false)
             caretView?.disableAnimations()
             caretView?.updateView()
-            keyRepeat?.invalidate()
-            keyRepeat = nil
-            repeatingHardwareKey = nil
+            stopHardwareKeyRepeat()
 
             terminalAccessory?.cancelTimer()
         }
@@ -1506,6 +1558,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
     }
     var keyRepeat: Timer?
     private var repeatingHardwareKey: UIKeyboardHIDUsage?
+
+    @objc private func stopHardwareKeyRepeat() {
+        keyRepeat?.invalidate()
+        keyRepeat = nil
+        repeatingHardwareKey = nil
+    }
 
     /// It looks like sending carriage return works on Unix and Windows remote hosts, so add that, but keeping a public
     /// property in case someone needs the return key to send different sequences.
@@ -1569,23 +1627,17 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                     data = .bytes (terminal.applicationCursor ? EscapeSequences.moveRightApp : EscapeSequences.moveRightNormal)
                 }
             case .keyboardPageUp:
-                if terminal.applicationCursor {
-                    data = .bytes (EscapeSequences.cmdPageUp)
-                } else {
-                    pageUp()
-                }
+                data = .historyPage(up: true)
 
             case .keyboardPageDown:
-                if terminal.applicationCursor {
-                    data = .bytes (EscapeSequences.cmdPageDown)
-                } else {
-                    pageDown()
-                }
+                data = .historyPage(up: false)
             case .keyboardHome:
                 data = .bytes (terminal.applicationCursor ? EscapeSequences.moveHomeApp : EscapeSequences.moveHomeNormal)
 
             case .keyboardEnd:
                 data = .bytes (terminal.applicationCursor ? EscapeSequences.moveEndApp : EscapeSequences.moveEndNormal)
+            case .keyboardDeleteOrBackspace where key.modifierFlags.intersection([.command, .control, .alternate]).isEmpty:
+                data = .backwardDelete
             case .keyboardDeleteForward:
                 data = .bytes (EscapeSequences.cmdDelKey)
 
@@ -1664,7 +1716,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
                 keyRepeat?.invalidate()
                 keyRepeat = Timer (fire: Date(timeInterval: 0.4, since: Date()),
                                    interval: 0.1,
-                                   repeats: true) { timer in
+                                   repeats: true) { [weak self] timer in
+                    guard let self else { timer.invalidate(); return }
+                    if case .backwardDelete = sendableData, self._markedTextRange != nil {
+                        self.stopHardwareKeyRepeat()
+                        return
+                    }
                     self.sendData(data: sendableData)
                 }
                 RunLoop.current.add(keyRepeat!, forMode: .default)
@@ -1678,16 +1735,12 @@ open class TerminalView: UIScrollView, UITextInputTraits, UIKeyInput, UIScrollVi
 
     public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if presses.contains(where: { $0.key?.keyCode == repeatingHardwareKey }) {
-            keyRepeat?.invalidate()
-            keyRepeat = nil
-            repeatingHardwareKey = nil
+            stopHardwareKeyRepeat()
         }
         super.pressesEnded(presses, with: event)
     }
     public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        keyRepeat?.invalidate()
-        keyRepeat = nil
-        repeatingHardwareKey = nil
+        stopHardwareKeyRepeat()
         super.pressesCancelled(presses, with: event)
     }
 

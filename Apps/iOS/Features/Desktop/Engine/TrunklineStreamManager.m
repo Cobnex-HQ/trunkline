@@ -11,7 +11,8 @@
 
 #import "StreamManager.h"
 #import "CryptoManager.h"
-#import "HttpManager.h"
+#import "TrunklineDesktopHTTPManager.h"
+#import "TrunklineStream.h"
 #import "Utils.h"
 
 #import "StreamView.h"
@@ -72,6 +73,7 @@ BOOL TrunklineDesktopStreamAvailable(void) {
 
     UIView* _renderView;
     TrunklineOwnedConnection* _connection;
+    TrunklineDesktopHTTPManager *_launchHTTP;
     NSUUID *_leaseToken;
     BOOL _denied;
     BOOL _stopRequested;
@@ -100,18 +102,22 @@ BOOL TrunklineDesktopStreamAvailable(void) {
     }
     [CryptoManager generateKeyPairUsingSSL];
     
-    HttpManager* hMan = [[HttpManager alloc] initWithAddress:_config.host httpsPort:_config.httpsPort
-                                                     serverCert:_config.serverCert];
+    TrunklineDesktopHTTPManager *hMan = [[TrunklineDesktopHTTPManager alloc] initWithAddress:_config.host
+        httpsPort:_config.httpsPort serverCert:_config.serverCert];
+    @synchronized (self) {
+        if (self.cancelled) return;
+        _launchHTTP = hMan;
+    }
     
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
-    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
-                                       fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+    [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]]];
+    if (self.cancelled) return;
     NSString* pairStatus = [serverInfoResp getStringTag:@"PairStatus"];
     NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
     NSString* gfeVersion = [serverInfoResp getStringTag:@"GfeVersion"];
     NSString* serverState = [serverInfoResp getStringTag:@"state"];
     if (![serverInfoResp isStatusOk]) {
-        [self.elephantCallbacks launchFailed:serverInfoResp.statusMessage];
+        [self reportLaunchFailure:serverInfoResp.statusMessage status:serverInfoResp.statusCode];
         return;
     }
     else if (pairStatus == NULL || appversion == NULL || serverState == NULL) {
@@ -120,8 +126,7 @@ BOOL TrunklineDesktopStreamAvailable(void) {
     }
     
     if (![pairStatus isEqualToString:@"1"]) {
-        // Not paired
-        [self.elephantCallbacks launchFailed:@"Device not paired to PC"];
+        [self reportLaunchFailure:@"Desktop pairing is no longer accepted. Pair again to open your desktop." status:401];
         return;
     }
     
@@ -142,6 +147,7 @@ BOOL TrunklineDesktopStreamAvailable(void) {
     
     // resumeApp and launchApp handle calling launchFailed
     NSString* sessionUrl;
+    if (self.cancelled) return;
     if ([serverState hasSuffix:@"_SERVER_BUSY"]) {
         // App already running, resume it
         if (![self resumeApp:hMan receiveSessionUrl:&sessionUrl]) {
@@ -165,6 +171,16 @@ BOOL TrunklineDesktopStreamAvailable(void) {
         NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
         [opQueue addOperation:self->_connection];
     });
+}
+
+- (void)cancel {
+    [super cancel];
+    TrunklineDesktopHTTPManager *http;
+    @synchronized (self) {
+        http = _launchHTTP;
+        _launchHTTP = nil;
+    }
+    [http cancelPendingRequests];
 }
 
 - (void) stopStream
@@ -193,9 +209,10 @@ BOOL TrunklineDesktopStreamAvailable(void) {
 - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
     HttpResponse* launchResp = [[HttpResponse alloc] init];
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:launchResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"launch" config:_config]]];
+    if (self.cancelled) return FALSE;
     NSString *gameSession = [launchResp getStringTag:@"gamesession"];
     if (![launchResp isStatusOk]) {
-        [self.elephantCallbacks launchFailed:launchResp.statusMessage];
+        [self reportLaunchFailure:launchResp.statusMessage status:launchResp.statusCode];
         Log(LOG_E, @"Failed Launch Response: %@", launchResp.statusMessage);
         return FALSE;
     } else if (gameSession == NULL || [gameSession isEqualToString:@"0"]) {
@@ -211,9 +228,10 @@ BOOL TrunklineDesktopStreamAvailable(void) {
 - (BOOL) resumeApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
     HttpResponse* resumeResp = [[HttpResponse alloc] init];
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:resumeResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"resume" config:_config]]];
+    if (self.cancelled) return FALSE;
     NSString* resume = [resumeResp getStringTag:@"resume"];
     if (![resumeResp isStatusOk]) {
-        [self.elephantCallbacks launchFailed:resumeResp.statusMessage];
+        [self reportLaunchFailure:resumeResp.statusMessage status:resumeResp.statusCode];
         Log(LOG_E, @"Failed Resume Response: %@", resumeResp.statusMessage);
         return FALSE;
     } else if (resume == NULL || [resume isEqualToString:@"0"]) {
@@ -224,6 +242,16 @@ BOOL TrunklineDesktopStreamAvailable(void) {
     
     *sessionUrl = [resumeResp getStringTag:@"sessionUrl0"];
     return TRUE;
+}
+
+- (void)reportLaunchFailure:(NSString *)message status:(NSInteger)status {
+    id<ConnectionCallbacks> callbacks = self.elephantCallbacks;
+    if ([callbacks respondsToSelector:@selector(desktopLaunchFailed:pairingRejected:)]) {
+        [(id<TrunklineDesktopLaunchFailureHandling>)callbacks desktopLaunchFailed:message
+             pairingRejected:TrunklineDesktopPairingWasRejected(status)];
+    } else {
+        [callbacks launchFailed:message];
+    }
 }
 
 - (NSDictionary<NSString *, NSNumber *> *)trunklineNetworkSample {

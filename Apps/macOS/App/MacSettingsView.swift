@@ -5,6 +5,9 @@ struct MacSettingsView: View {
     var body: some View {
         Form {
             Section("Appearance") { AppearancePicker() }
+            #if DEBUG
+            DeviceRefreshSection()
+            #endif
             Section("About") {
                 HStack(spacing: 12) {
                     Image("ElephantLogo").resizable().scaledToFit().frame(width: 40, height: 40).accessibilityHidden(true)

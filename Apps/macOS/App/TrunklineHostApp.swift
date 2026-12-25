@@ -122,7 +122,7 @@ struct HostView: View {
                 case .desktop:
                     Form {
                         sharingNoticeSection
-                        DesktopSharingView(engine: model.sunshine, enabled: model.isRunning)
+                        DesktopSharingView(engine: model.sunshine, enabled: model.isRunning, restartDesktop: model.restartDesktop)
                         if !model.isRunning && sharingNotice == nil { Section { Button("Open Sharing") { panel = .sharing } } }
                     }.formStyle(.grouped)
                 case .power:

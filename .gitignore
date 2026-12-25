@@ -32,3 +32,9 @@ Vendor/SunshineSource/
 Vendor/SunshineRuntime/
 Vendor/OpenSSL/
 Vendor/streaming-sources.json
+
+# Kotlin and Android local state
+Apps/Kotlin/.gradle/
+Apps/Kotlin/.kotlin/
+Apps/Kotlin/**/build/
+Apps/Kotlin/local.properties

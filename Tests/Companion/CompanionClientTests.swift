@@ -11,6 +11,49 @@ import SwiftTerm
 
 @MainActor
 final class CompanionClientTests: XCTestCase {
+    func testWrongDownloadFilenameTriggersCancellation() {
+        let files = ClientFiles()
+        files.configure(fileFeatures: ["cancellation"])
+        files.download(.init(name: "report.txt", path: "folder/report.txt", isDirectory: false, size: 2))
+        files.handle(.downloadStarted(id: UUID(), name: "other.txt", size: 2))
+        XCTAssertNotNil(files.cancellation)
+        files.reset()
+    }
+
+    func testInvalidPreviewDoesNotLeaveAClickableStaleScreen() {
+        let viewer = PortableViewer()
+        viewer.configure(["portableOnly","portableDesktopV1","portableClickV1"])
+        let jpeg = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 24)).jpegData(withCompressionQuality: 0.6) { _ in }
+        viewer.waiting = true
+        viewer.receive(jpeg)
+        XCTAssertNotNil(viewer.image)
+        viewer.waiting = true
+        viewer.receive(Data())
+        XCTAssertNil(viewer.image)
+    }
+
+    func testPortableViewerNegotiatesAndClearsFrames() throws {
+        let viewer = PortableViewer()
+        viewer.configure(["portableDesktopV1", "portableClickV1"])
+        XCTAssertFalse(viewer.enabled, "Mac hosts retain the full workspace")
+        viewer.configure(["portableOnly", "portableDesktopV1"])
+        XCTAssertTrue(viewer.enabled)
+        XCTAssertFalse(viewer.clicks)
+        let jpeg = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 24)).jpegData(withCompressionQuality: 0.7) { _ in }
+        viewer.receive(jpeg)
+        XCTAssertNil(viewer.image)
+        viewer.waiting = true
+        viewer.receive(Data([1]))
+        XCTAssertFalse(viewer.waiting)
+        XCTAssertNil(viewer.image)
+        viewer.waiting = true
+        viewer.receive(jpeg)
+        XCTAssertNotNil(viewer.image)
+        viewer.configure(nil)
+        XCTAssertFalse(viewer.enabled)
+        XCTAssertNil(viewer.image)
+    }
+
     func testClipboardSetupDoesNotEnableResumableRequestsOnLegacyHosts() {
         let client = ClientFiles()
         client.configure(fileFeatures: ["mutations", "cancellation"])
@@ -39,6 +82,36 @@ final class CompanionClientTests: XCTestCase {
         XCTAssertTrue(desktop.stats)
         XCTAssertEqual(store.load("first").clipboard, .fromMac)
     }
+    func testTabletDesktopWaitsForFreshGeometry() throws {
+        let controls = ClientControls()
+        var messages: [WireMessage] = []
+        controls.send = { messages.append($0) }
+        let action = MacControlAction.tabletDesktop(.init(width: 2316, height: 1512))
+        controls.perform(action)
+        XCTAssertTrue(messages.isEmpty, "Older hosts must not receive a new action")
+        var state = MacControlSnapshot(apps: [], windows: [], displays: [], volume: nil, muted: nil,
+                                       accessibility: true, frontmostApp: "Finder")
+        state.supportsTabletDesktop = true
+        _ = controls.handle(.controls(state))
+        controls.perform(action)
+        let id = try XCTUnwrap(controls.pending)
+        controls.refresh(automatically: true)
+        XCTAssertEqual(messages.count, 1)
+        _ = controls.handle(.controlResult(.init(id: id)))
+        XCTAssertTrue(controls.awaitingTabletRefresh)
+        guard case let .requestControls(_, refreshID, _, _) = messages.last else { return XCTFail("Missing refresh") }
+        state.requestID = UUID()
+        _ = controls.handle(.controls(state))
+        XCTAssertTrue(controls.awaitingTabletRefresh)
+        state.requestID = refreshID
+        state.tabletDisplayID = "25"
+        _ = controls.handle(.controls(state))
+        XCTAssertFalse(controls.awaitingTabletRefresh)
+        XCTAssertEqual(controls.snapshot?.tabletDisplayID, "25")
+        controls.reset()
+        XCTAssertNil(controls.snapshot)
+    }
+
     func testDisplayPreferenceRestoresOnceAndOnlySavesAcknowledgedSelection() {
         let controls = ClientControls()
         var requests: [WireMessage] = [], saved: [String] = []
@@ -76,12 +149,12 @@ final class CompanionClientTests: XCTestCase {
         adaptive.observe(controls: controls, ceiling: 8000, loss: 0.1, sampleTime: 3, now: 3)
         XCTAssertTrue(requests.isEmpty, "Older hosts must never receive the new command")
         state.desktopQuality = try JSONDecoder().decode(DesktopQualityState.self,
-            from: Data(#"{"session":42,"maximum":8000,"requested":8000,"applied":8000,"failed":false}"#.utf8))
+            from: Data(#"{"session":42,"maximum":8000,"requested":4000,"applied":4000,"failed":false}"#.utf8))
         _ = controls.handle(.controls(state))
         adaptive.observe(controls: controls, ceiling: 8000, loss: 0.1, sampleTime: 5, now: 5)
         adaptive.observe(controls: controls, ceiling: 8000, loss: 0.1, sampleTime: 7, now: 7)
         guard case let .control(request) = requests.last else { return XCTFail("Expected a quality request") }
-        XCTAssertEqual(request.action, .desktopBitrate(session: 42, kbps: 5600))
+        XCTAssertEqual(request.action, .desktopBitrate(session: 42, kbps: 2800))
         let rejected = MacControlResult(id: request.id, error: "Encoder changed")
         _ = controls.handle(.controlResult(rejected))
         adaptive.receive(rejected)
@@ -118,7 +191,7 @@ final class CompanionClientTests: XCTestCase {
         first.workspaceSection = .terminal
         second.workspaceSection = .files
         first.applicationDidEnterBackground()
-        XCTAssertEqual(first.phase, .setup)
+        XCTAssertEqual(first.phase, .connected)
         XCTAssertEqual(second.phase, .connected)
         XCTAssertEqual(second.workspaceSection, .files)
         XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled, "One window must not clear another connection’s awake request")
@@ -246,7 +319,7 @@ final class CompanionClientTests: XCTestCase {
         original.connect()
         try await terminalEventually { original.phase == .connected }
         original.requestDesktop()
-        original.applicationDidEnterBackground()
+        original.applicationDidEnterBackground(keepConnectionBriefly: false)
         XCTAssertTrue(original.shouldShowReconnect)
         let relaunched = makeModel()
         defer { original.disconnect(); relaunched.disconnect() }
@@ -285,6 +358,39 @@ final class CompanionClientTests: XCTestCase {
         XCTAssertTrue(model.shouldShowReconnect, "The login form must stay hidden after biometrics finish")
     }
 
+    func testBriefAppSwitchReusesTheAuthenticatedTerminalConnection() async throws {
+        let ready = expectation(description: "Live connection fixture")
+        let terminal = TerminalSessionInfo(id: UUID(), title: "Existing job", kind: .shell, isRunning: true)
+        let server = try TerminalCreationServer(ready: ready, sessions: [terminal])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let suite = "short-resume-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let port = try XCTUnwrap(server.listener.port)
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
+            SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
+        })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "e", count: 64)).link
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { model.sessions.count == 1 }
+        model.workspaceSection = .terminal
+        model.selectedTerminalID = terminal.id
+        model.applicationDidEnterBackground()
+        XCTAssertEqual(model.phase, .connected, "Keep the existing session during a brief app switch")
+        model.networkChanged(available: false)
+        XCTAssertEqual(model.phase, .connected, "Defer a transient offline path while the terminal is in the background")
+        model.networkChanged(available: true)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+        await model.applicationDidBecomeActive()
+        XCTAssertEqual(model.phase, .connected, "Returning should not show a reconnect screen")
+        XCTAssertEqual(model.selectedTerminalID, terminal.id)
+        XCTAssertEqual(server.authentications, 1)
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+    }
+
     func testBackgroundReturnRestoresAuthenticatedTerminalWithoutTypingPasscode() async throws {
         let ready = expectation(description: "Resume fixture")
         let session = TerminalSessionInfo(id: UUID(), title: "Existing job", kind: .shell, isRunning: true)
@@ -295,7 +401,9 @@ final class CompanionClientTests: XCTestCase {
         let suite = "resume-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
+        let model = ConnectionModel(defaults: defaults, backgroundConnectionGrace: .milliseconds(80),
+                                    terminalBackgroundConnectionGrace: .milliseconds(80),
+                                    deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
             SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
         })
         defer { model.disconnect() }
@@ -307,7 +415,7 @@ final class CompanionClientTests: XCTestCase {
         model.selectedTerminalID = session.id
         model.workspaceSection = .terminal
         model.applicationDidEnterBackground()
-        XCTAssertEqual(model.phase, .setup, "Backgrounding must release the host for another device")
+        try await terminalEventually { model.phase == .setup }
         XCTAssertTrue(model.shouldShowReconnect, "Terminal resume must hide the login form before foreground work runs")
         server.dropAuthentications = 1
         await model.applicationDidBecomeActive()
@@ -327,6 +435,43 @@ final class CompanionClientTests: XCTestCase {
         await model.applicationDidBecomeActive()
         XCTAssertEqual(model.phase, .setup, "An explicit disconnect must stay disconnected")
         XCTAssertEqual(server.authentications, 3)
+    }
+
+    func testReturningToATerminalStartsAFreshHeartbeat() async throws {
+        let ready = expectation(description: "Heartbeat fixture")
+        let terminal = TerminalSessionInfo(id: UUID(), title: "Existing job", kind: .shell, isRunning: true)
+        let server = try TerminalCreationServer(ready: ready, sessions: [terminal])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "terminal-heartbeat-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ConnectionModel(defaults: defaults, heartbeatInterval: 0.05, heartbeatTimeout: 0.25,
+            backgroundConnectionGrace: .milliseconds(80), terminalBackgroundConnectionGrace: .seconds(1),
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture") }, makeChannel: { _ in
+                SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
+            }, resolveLocalMac: { _ in nil }, loadAwayTicket: { _ in nil })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "a", count: 64)).link
+        model.passcode = "fixture"
+        model.connect()
+        try await terminalEventually { model.sessions.count == 1 && model.roundTripTime != nil }
+        model.workspaceSection = .terminal
+        model.selectedTerminalID = terminal.id
+        server.suppressPongsUntilNextAuthentication = true
+        let initialPings = server.pings
+        try await terminalEventually { server.pings > initialPings }
+        model.applicationDidEnterBackground()
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(model.phase, .connected)
+        server.suppressPongsUntilNextAuthentication = false
+        let returnedAt = ProcessInfo.processInfo.systemUptime
+        await model.applicationDidBecomeActive()
+        try await terminalEventually { (model.roundTripTime ?? 0) >= returnedAt }
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(model.selectedTerminalID, terminal.id)
+        XCTAssertEqual(server.authentications, 1)
     }
 
     func testAppSwitchDuringInitialConnectResumesTheAttempt() async throws {
@@ -364,13 +509,52 @@ final class CompanionClientTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
             SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
-        })
+        }, resolveLocalMac: { _ in nil }, loadAwayTicket: { _ in nil })
         defer { model.disconnect() }
         model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "c", count: 64)).link
         model.passcode = "fixture-passcode"
         model.connect()
         try await terminalEventually(timeout: 15) { model.phase == .connected }
         XCTAssertEqual(server.authenticationPasscodes, Array(repeating: "fixture-passcode", count: 5))
+    }
+
+    func testReconnectDeadlineSurvivesPathChangesAndLeavesAManualRetry() async throws {
+        let ready = expectation(description: "Reconnect fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "bounded-reconnect-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pairing = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "a", count: 64))
+        var reachable = false
+        var attempts = 0
+        let model = ConnectionModel(defaults: defaults, recoveryTimeout: .milliseconds(300),
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
+                attempts += 1
+                return SecureChannel(connection: NWConnection(host: "127.0.0.1", port: reachable ? port : 1, using: .tcp))
+            }, containsSavedSecret: { $0 == SavedMac.credentialKey(pairing.fingerprint) },
+            unlockSavedSecret: { _ in Data("fixture-passcode".utf8) })
+        defer { model.disconnect() }
+        model.pairingText = pairing.link
+        model.networkChanged(available: true)
+        await model.unlockSaved()
+        for _ in 0..<7 {
+            try await Task.sleep(for: .milliseconds(90))
+            model.networkChanged(available: true)
+        }
+        XCTAssertEqual(model.phase, .setup)
+        XCTAssertFalse(model.shouldShowReconnect)
+        XCTAssertTrue(model.canRetryConnection)
+        XCTAssertNotNil(model.error)
+        let attemptsAtPause = attempts
+        await model.applicationDidBecomeActive()
+        XCTAssertEqual(attempts, attemptsAtPause)
+        reachable = true
+        model.connect()
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture-passcode"])
     }
 
     func testNetworkRecoverySkipsTheReconnectBackoff() async throws {
@@ -385,18 +569,177 @@ final class CompanionClientTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
             SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
-        })
+        }, resolveLocalMac: { _ in nil }, loadAwayTicket: { _ in nil })
         defer { model.disconnect() }
         model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "a", count: 64)).link
         model.passcode = "fixture-passcode"
         model.connect()
-        model.networkChanged(available: false)
         try await terminalEventually(timeout: 8) { server.authentications == 4 && model.diagnostic.failure != nil }
+        model.networkChanged(available: false)
         XCTAssertEqual(model.phase, .connecting)
+        XCTAssertEqual(model.connectionStatus, "Waiting for a network connection…")
         XCTAssertNil(model.error)
         model.networkChanged(available: true)
         try await terminalEventually { model.phase == .connected }
         XCTAssertEqual(server.authenticationPasscodes, Array(repeating: "fixture-passcode", count: 5))
+    }
+
+    func testChangedWiFiRestartsAnAttemptWithoutWaitingForTimeout() async throws {
+        let ready = expectation(description: "New network fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "wifi-change-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var channelCount = 0
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
+            channelCount += 1
+            return SecureChannel(connection: NWConnection(host: "127.0.0.1", port: channelCount == 1 ? 1 : port, using: .tcp))
+        })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "b", count: 64)).link
+        model.networkChanged(available: true)
+        model.passcode = "fixture-passcode"
+        model.connect()
+        model.networkChanged(available: true)
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertEqual(channelCount, 2)
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture-passcode"])
+    }
+
+    func testNetworkHandoffReclaimsTheMacOnTheFirstAuthentication() async throws {
+        let ready = expectation(description: "Handoff fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        server.keepAdmissionAfterDisconnect = true
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "handoff-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let device = DeviceClaim(name: "Fixture device")
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in device }, makeChannel: { _ in
+            SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
+        })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "b", count: 64)).link
+        model.networkChanged(available: true)
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { model.phase == .connected }
+        model.networkChanged(available: false)
+        model.networkChanged(available: true)
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture-passcode", "fixture-passcode"])
+    }
+
+    func testRouteUpdateKeepsAResponsiveDesktopConnection() async throws {
+        let ready = expectation(description: "Healthy route fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "healthy-route-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture") },
+            makeChannel: { _ in SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp)) })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "b", count: 64)).link
+        model.networkChanged(available: true)
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { model.phase == .connected && model.roundTripMS != nil }
+        model.requestDesktop()
+        let previousPings = server.pings
+        model.networkChanged(available: true)
+        XCTAssertEqual(model.phase, .connected)
+        try await terminalEventually { server.pings > previousPings }
+        XCTAssertTrue(model.wantsDesktopOpen)
+        XCTAssertEqual(server.authentications, 1)
+    }
+
+    func testAwayBusyDoesNotDiscardTheLocalReconnect() async throws {
+        let ready = expectation(description: "Local recovery fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "away-busy-local-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let ticket = RemoteAccessTicket(config: .init(key: [1, 2, 3], expected: "12D3KooWfixture"),
+                                        helper: "/ip4/203.0.113.1/udp/4001/quic-v1/p2p/12D3KooWfixture")
+        var localAvailable = true
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture") }, makeChannel: { _ in
+            let channel = SecureChannel(connection: NWConnection(host: "127.0.0.1", port: localAvailable ? port : 1, using: .tcp))
+            if !localAvailable {
+                Task { @MainActor in channel.close("Local connection refused", diagnostic: .notListening) }
+            }
+            return channel
+        }, resolveLocalMac: { _ in nil }, loadAwayTicket: { _ in ticket }, startAwayTunnel: { _, _ in
+            throw RemoteConnection.StartFailure.inUse
+        })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "b", count: 64)).link
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { model.phase == .connected }
+        model.requestDesktop()
+        localAvailable = false
+        server.rejectSession(cause: .interrupted)
+        try await terminalEventually { model.diagnostic.failure == .notListening }
+        XCTAssertTrue(model.shouldShowReconnect)
+        localAvailable = true
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertTrue(model.wantsDesktopOpen)
+        XCTAssertEqual(server.authentications, 2)
+    }
+
+    func testHostReportedInterruptionRestoresOpenDesktopWithoutSigningOut() async throws {
+        let ready = expectation(description: "Interruption fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "desktop-interruption-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
+            SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
+        })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "b", count: 64)).link
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { model.phase == .connected }
+        model.requestDesktop()
+        server.rejectSession(cause: .interrupted)
+        try await terminalEventually { model.phase != .connected }
+        XCTAssertTrue(model.shouldShowReconnect)
+        XCTAssertTrue(model.wantsDesktopOpen)
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertTrue(model.wantsDesktopOpen)
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture-passcode", "fixture-passcode"])
+
+        server.rejectSession(message: "Session expired. Connect again.")
+        try await terminalEventually { model.phase != .connected }
+        XCTAssertTrue(model.shouldShowReconnect, "A legacy host expiry must still renew the connection")
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertTrue(model.wantsDesktopOpen)
+
+        server.rejectSession(cause: .sessionExpired)
+        try await terminalEventually { model.phase != .connected }
+        XCTAssertTrue(model.shouldShowReconnect)
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertTrue(model.wantsDesktopOpen)
+
+        server.rejectSession(cause: .deviceRevoked)
+        try await terminalEventually { model.phase == .setup }
+        XCTAssertFalse(model.canRetryConnection)
+        XCTAssertFalse(model.wantsDesktopOpen)
     }
 
     func testBackgroundReturnHonoursAnotherDeviceUsingTheMac() async throws {
@@ -416,7 +759,7 @@ final class CompanionClientTests: XCTestCase {
         model.passcode = "fixture-passcode"
         model.connect()
         try await terminalEventually { model.phase == .connected }
-        model.applicationDidEnterBackground()
+        model.applicationDidEnterBackground(keepConnectionBriefly: false)
         server.rejection = "This Mac is in use on another device."
         await model.applicationDidBecomeActive()
         try await terminalEventually { model.error != nil }
@@ -443,7 +786,7 @@ final class CompanionClientTests: XCTestCase {
         model.passcode = "fixture-passcode"
         model.connect()
         try await terminalEventually { model.phase == .connected }
-        model.applicationDidEnterBackground()
+        model.applicationDidEnterBackground(keepConnectionBriefly: false)
         server.rejection = "Mac in use"
         server.rejectionCause = .hostBusy
         await model.applicationDidBecomeActive()
@@ -559,6 +902,76 @@ final class CompanionClientTests: XCTestCase {
         let count = output.bytes.count
         try await Task.sleep(for: .milliseconds(650))
         XCTAssertEqual(output.bytes.count, count)
+    }
+
+    func testHeldHardwareBackspaceRepeatsUntilRelease() async throws {
+        let terminal = SessionTerminalView(frame: .zero, font: nil)
+        let output = TerminalInputRecorder()
+        terminal.terminalDelegate = output
+        terminal.insertText("abcdef")
+        output.bytes.removeAll()
+        let key = TerminalFixtureKey(); key.usage = .keyboardDeleteOrBackspace
+        let press = TerminalFixturePress(); press.fixtureKey = key
+        terminal.pressesBegan([press], with: nil)
+        XCTAssertEqual(output.bytes, [127])
+        try await terminalEventually { output.bytes.count >= 3 }
+        terminal.pressesEnded([press], with: nil)
+        let stopped = output.bytes
+        XCTAssertTrue(stopped.allSatisfy { $0 == 127 })
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(output.bytes, stopped)
+    }
+
+    func testSoftwareBackspaceRemainsAvailableWithAnEmptyLocalBuffer() {
+        let terminal = SessionTerminalView(frame: .zero, font: nil)
+        let output = TerminalInputRecorder()
+        terminal.terminalDelegate = output
+        terminal.feed(text: "mac% editing a remote line")
+        XCTAssertTrue(terminal.hasText)
+        terminal.deleteBackward()
+        XCTAssertTrue(terminal.hasText)
+        terminal.deleteBackward()
+        XCTAssertEqual(output.bytes, [127, 127])
+    }
+
+    func testTerminalShortcutReturnResetsTheKeyboardBuffer() throws {
+        let terminal = SessionTerminalView(frame: .zero, font: nil)
+        let output = TerminalInputRecorder()
+        terminal.terminalDelegate = output
+        terminal.returnByteSequence = [13, 10]
+        terminal.insertText("command")
+        let input = TerminalShortcutInput()
+        input.terminal = terminal
+        input.send(.enter)
+        let range = try XCTUnwrap(terminal.textRange(from: terminal.beginningOfDocument, to: terminal.endOfDocument))
+        XCTAssertEqual(terminal.text(in: range), "")
+        XCTAssertEqual(output.bytes, Array("command".utf8) + [13, 10])
+    }
+
+    func testHardwarePageKeysScrollTheVisibleHistoryAndReachFullScreenApps() async throws {
+        let terminal = SessionTerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 300), font: nil)
+        let output = TerminalInputRecorder()
+        terminal.terminalDelegate = output
+        terminal.layoutIfNeeded()
+        terminal.feed(text: String(repeating: "history\r\n", count: 140))
+        try await terminalEventually { terminal.contentSize.height > 600 }
+        terminal.jumpToLatest()
+        let bottom = terminal.contentOffset.y
+        func press(_ usage: UIKeyboardHIDUsage) {
+            let key = TerminalFixtureKey(); key.usage = usage
+            let press = TerminalFixturePress(); press.fixtureKey = key
+            terminal.pressesBegan([press], with: nil)
+            terminal.pressesEnded([press], with: nil)
+        }
+        press(.keyboardPageUp)
+        XCTAssertLessThan(terminal.contentOffset.y, bottom)
+        press(.keyboardPageDown)
+        XCTAssertEqual(terminal.contentOffset.y, bottom, accuracy: 1)
+        XCTAssertTrue(output.bytes.isEmpty)
+        terminal.feed(text: "\u{1b}[?1049h")
+        press(.keyboardPageUp)
+        press(.keyboardPageDown)
+        XCTAssertEqual(output.bytes, EscapeSequences.cmdPageUp + EscapeSequences.cmdPageDown)
     }
 
     func testHardwareTerminalControlUsesLayoutAndUnicodeStaysIntact() {
@@ -774,6 +1187,28 @@ final class CompanionClientTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(terminal.contentOffset.y, terminal.contentSize.height - terminal.bounds.height - 1, "Continue following when already at the bottom")
     }
 
+    func testExpandingTerminalViewportKeepsHistoryPausedUntilJumpToLatest() async throws {
+        let terminal = SessionTerminalView(frame: CGRect(x: 0, y: 0, width: 390, height: 260), font: nil)
+        terminal.layoutIfNeeded()
+        terminal.feed(text: String(repeating: "history\r\n", count: 140))
+        try await terminalEventually { terminal.contentSize.height > 1000 }
+        terminal.jumpToLatest()
+        terminal.contentOffset.y -= 150
+        terminal.layoutIfNeeded()
+        terminal.frame.size.height = 600
+        terminal.setNeedsLayout()
+        terminal.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(100))
+        let historyOffset = terminal.contentOffset.y
+        terminal.feed(text: String(repeating: "new output\r\n", count: 4))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(terminal.contentOffset.y, historyOffset, accuracy: 1)
+        terminal.jumpToLatest()
+        terminal.feed(text: "live output\r\n")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(terminal.contentOffset.y, terminal.contentSize.height - terminal.bounds.height, accuracy: 1)
+    }
+
     func testShellExitReturnsToSessionListAndKeepsHistoryAvailable() {
         let model = ConnectionModel()
         let id = UUID()
@@ -920,11 +1355,8 @@ final class CompanionClientTests: XCTestCase {
         defer { observer.cancel(); first.disconnect(); second.disconnect() }
         let pairing = try PairingDetails(host: "studio.local", port: 47995, fingerprint: String(repeating: "a", count: 64))
         first.receivePairingLink(try XCTUnwrap(URL(string: pairing.link)))
-        first.useAwayAccess = true
-        first.useAwayAccess = false
-        first.useAwayAccess = true
         XCTAssertTrue(second.savedMacs.isEmpty, "Refresh must wait until the current save finishes")
-        try await terminalEventually { second.savedMacs.first?.away == true }
+        try await terminalEventually { second.savedMacs.count == 1 }
         XCTAssertEqual(second.savedMacs.map(\.id), [pairing.fingerprint])
         XCTAssertEqual(first.savedMacs, second.savedMacs)
         XCTAssertNil(second.selectedMacID, "Refreshing choices must not switch another window's Mac")
@@ -985,54 +1417,251 @@ final class CompanionClientTests: XCTestCase {
         let b = try PairingDetails(host: "laptop.local", port: 47995, fingerprint: String(repeating: "e", count: 64))
         let model = ConnectionModel(defaults: defaults)
         model.receivePairingLink(try XCTUnwrap(URL(string: a.link)))
-        model.useAwayAccess = true
         model.receivePairingLink(try XCTUnwrap(URL(string: b.link)))
-        XCTAssertFalse(model.useAwayAccess)
         model.phase = .connected; model.passcode = "unsaved"
         model.switchMac(a.fingerprint)
         XCTAssertEqual(model.phase, .setup)
         XCTAssertEqual(model.pairingText, a.link)
-        XCTAssertTrue(model.useAwayAccess)
         XCTAssertTrue(model.passcode.isEmpty)
         model.forget()
         XCTAssertEqual(model.pairingText, b.link)
-        XCTAssertFalse(model.useAwayAccess)
         XCTAssertEqual(model.savedMacs.count, 1)
     }
 
-    func testOtherWiFiOffersAwayButReachableLocalMacDoesNot() async throws {
-        let ready = expectation(description: "Route probe fixture")
-        let disconnected = expectation(description: "Reachability probe completed without authentication")
-        let stopped = expectation(description: "Route listener has closed")
-        let server = try TerminalCreationServer(ready: ready, stopped: stopped, disconnected: disconnected, sessions: [])
+    func testAutomaticRouteUsesLocalThenAwayWhenLocalStopsWorking() async throws {
+        let ready = expectation(description: "Route fixture")
+        let terminal = TerminalSessionInfo(id: UUID(), title: "Existing job", kind: .shell, isRunning: true)
+        let server = try TerminalCreationServer(ready: ready, sessions: [terminal])
         defer { server.stop() }
         await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
         let port = try XCTUnwrap(server.listener.port)
         let suite = "trunkline-route-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let ticket = RemoteAccessTicket(config: .init(key: [1,2,3], expected: "12D3KooWfixture"), helper: "/ip4/203.0.113.1/udp/4001/quic-v1/p2p/12D3KooWfixture")
-        let pairing = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "f", count: 64), remote: ticket)
+        let ticket = RemoteAccessTicket(config: .init(key: [1, 2, 3], expected: "12D3KooWfixture"),
+                                        helper: "/ip4/203.0.113.1/udp/4001/quic-v1/p2p/12D3KooWfixture")
+        let pairing = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "f", count: 64))
+        var savedMacs = SavedMacStore(defaults: defaults)
+        savedMacs.save(pairing, away: true)
+        var localAvailable = true
+        var awayStarts = 0
         let model = ConnectionModel(defaults: defaults,
-            deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp)) })
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { details in
+                let reachable = localAvailable || details.host == "127.0.0.1"
+                return SecureChannel(connection: NWConnection(host: "127.0.0.1", port: reachable ? port : 1, using: .tcp))
+            }, loadAwayTicket: { _ in ticket }, startAwayTunnel: { _, _ in
+                awayStarts += 1
+                if localAvailable { try await Task.sleep(for: .seconds(3)) }
+            })
+        defer { model.disconnect() }
+        model.networkChanged(available: true)
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { model.phase == .connected && model.hasLoadedTerminals }
+        XCTAssertEqual(model.diagnostic.route, .local)
+        model.workspaceSection = .terminal
+        model.selectedTerminalID = terminal.id
+        let initialAwayStarts = awayStarts
+        localAvailable = false
+        server.suppressPongsUntilNextAuthentication = true
+        model.networkChanged(available: true)
+        XCTAssertEqual(model.phase, .connected)
+        try await terminalEventually(timeout: 5) { model.phase == .connected && model.hasLoadedTerminals && model.diagnostic.route == .away }
+        XCTAssertEqual(model.diagnostic.route, .away)
+        XCTAssertEqual(awayStarts, initialAwayStarts + 1)
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture-passcode", "fixture-passcode"])
+        XCTAssertEqual(model.selectedTerminalID, terminal.id)
+        XCTAssertEqual(model.workspaceSection, .terminal)
+        XCTAssertEqual(server.creations, 0)
+
+        model.networkChanged(available: false)
+        XCTAssertEqual(model.phase, .connecting)
+        XCTAssertEqual(model.connectionStatus, "Waiting for a network connection…")
+        XCTAssertEqual(server.authentications, 2)
+        model.networkChanged(available: true)
+        try await terminalEventually { model.phase == .connected && model.hasLoadedTerminals }
+        XCTAssertEqual(model.diagnostic.route, .away)
+        XCTAssertEqual(model.selectedTerminalID, terminal.id)
+    }
+
+    func testUnreachableLocalRouteFallsBackToAwayWithoutAskingForThePasscodeAgain() async throws {
+        let ready = expectation(description: "Away tunnel fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "hotspot-route-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pairing = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "a", count: 64))
+        let ticket = RemoteAccessTicket(config: .init(key: [1, 2, 3], expected: "12D3KooWfixture"),
+                                        helper: "/ip4/203.0.113.1/udp/4001/quic-v1/p2p/12D3KooWfixture")
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") },
+            makeChannel: { details in
+                SecureChannel(connection: NWConnection(host: "127.0.0.1", port: details.host == "127.0.0.1" ? port : 1, using: .tcp))
+            }, loadAwayTicket: { $0 == pairing.fingerprint ? ticket : nil }, startAwayTunnel: { _, _ in },
+            containsSavedSecret: { $0 == RemoteAccessTicket.storageKey(pairing.fingerprint) })
         defer { model.disconnect() }
         model.pairingText = pairing.link
-        model.networkChanged(available: true)
-        await fulfillment(of: [disconnected], timeout: fixtureStartupTimeout)
-        XCTAssertFalse(model.offerAwayAccess, "A reachable paired Mac should stay local")
-        XCTAssertEqual(server.authentications, 0, "Reachability must not send credentials or occupy the Mac")
-        server.stop()
-        await fulfillment(of: [stopped], timeout: fixtureStartupTimeout)
-        model.networkChanged(available: true)
-        try await terminalEventually(timeout: 5) { model.offerAwayAccess }
-        model.chooseAwayAccess()
-        XCTAssertTrue(model.useAwayAccess)
-        XCTAssertFalse(model.offerAwayAccess)
-        model.networkChanged(available: true)
-        XCTAssertFalse(model.offerAwayAccess, "Do not interrupt an already selected Away route")
-        model.useAwayAccess = false
-        model.networkChanged(available: false)
-        XCTAssertFalse(model.offerAwayAccess, "Offline is not evidence of an Away route")
+        model.passcode = "fixture-passcode"
+        let started = ContinuousClock.now
+        model.connect()
+        try await terminalEventually(timeout: 7) { model.phase == .connected }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(1.5), "Away should not wait for a stalled local connection")
+        XCTAssertEqual(model.diagnostic.route, .away)
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture-passcode"])
+        XCTAssertTrue(model.passcode.isEmpty)
+    }
+
+    func testStaleLocalPairingRediscoversMacWhileAwayIsTrying() async throws {
+        let ready = expectation(description: "Local fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "trunkline-local-rediscovery-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stale = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "e", count: 64))
+        let current = try PairingDetails(host: "mac.local.", port: port.rawValue, fingerprint: stale.fingerprint)
+        let ticket = RemoteAccessTicket(config: .init(key: [1, 2, 3], expected: "12D3KooWfixture"),
+                                        helper: "/ip4/203.0.113.1/udp/4001/quic-v1/p2p/12D3KooWfixture")
+        var attempts: [PairingDetails] = []
+        var awayStarts = 0
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") },
+            makeChannel: { details in
+                attempts.append(details)
+                return SecureChannel(connection: NWConnection(host: "127.0.0.1", port: details == current ? port : 1, using: .tcp))
+            }, resolveLocalMac: { _ in current }, loadAwayTicket: { _ in ticket },
+            startAwayTunnel: { _, _ in awayStarts += 1; try await Task.sleep(for: .seconds(3)) })
+        defer { model.disconnect() }
+        model.pairingText = stale.link
+        model.passcode = "fixture"
+        let started = ContinuousClock.now
+        model.connect()
+        try await terminalEventually(timeout: 7) { model.phase == .connected }
+        XCTAssertLessThan(started.duration(to: .now), .seconds(2),
+                          "Bonjour must run before the saved address times out")
+        XCTAssertEqual(attempts, [stale, current])
+        XCTAssertEqual(model.diagnostic.route, .local)
+        XCTAssertEqual(model.sessionPairingLink, current.link)
+        XCTAssertLessThanOrEqual(awayStarts, 1)
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture"])
+    }
+
+    func testAlternateRouteSurvivesFirstRouteAuthenticationFailure() async throws {
+        let stalledReady = expectation(description: "First route ready")
+        let fallbackReady = expectation(description: "Fallback route ready")
+        let stalled = try TerminalCreationServer(ready: stalledReady, sessions: [])
+        let fallback = try TerminalCreationServer(ready: fallbackReady, sessions: [])
+        defer { stalled.stop(); fallback.stop() }
+        stalled.holdAuthentication = true
+        await fulfillment(of: [stalledReady, fallbackReady], timeout: fixtureStartupTimeout)
+        let stalledPort = try XCTUnwrap(stalled.listener.port)
+        let fallbackPort = try XCTUnwrap(fallback.listener.port)
+        let fingerprint = String(repeating: "d", count: 64)
+        let saved = try PairingDetails(host: "192.0.2.1", port: stalledPort.rawValue, fingerprint: fingerprint)
+        let discovered = try PairingDetails(host: "mac.local.", port: stalledPort.rawValue, fingerprint: fingerprint)
+        let suite = "stalled-route-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ConnectionModel(defaults: defaults, authenticationTimeout: .milliseconds(500),
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture") }, makeChannel: { pairing in
+                SecureChannel(connection: NWConnection(host: "127.0.0.1", port: pairing == saved ? stalledPort : fallbackPort, using: .tcp))
+            }, resolveLocalMac: { _ in
+                try? await Task.sleep(for: .milliseconds(100)); return discovered
+            }, loadAwayTicket: { _ in nil })
+        defer { model.disconnect() }
+        model.pairingText = saved.link
+        model.passcode = "fixture"
+        model.connect()
+        try await terminalEventually { stalled.authentications == 1 }
+        XCTAssertEqual(fallback.authentications, 0)
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertEqual(model.sessionPairingLink, discovered.link)
+        XCTAssertEqual(stalled.authentications, 1)
+        XCTAssertEqual(fallback.authenticationPasscodes, ["fixture"])
+    }
+
+    func testLateRouteGetsAnAuthenticationWindowAfterTheRecoveryDeadline() async throws {
+        let ready = expectation(description: "Late route ready")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        server.holdAuthentication = true
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let saved = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "a", count: 64))
+        let discovered = try PairingDetails(host: "mac.local.", port: port.rawValue, fingerprint: saved.fingerprint)
+        let suite = "late-route-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = ConnectionModel(defaults: defaults, recoveryTimeout: .milliseconds(350), authenticationTimeout: .seconds(1),
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture") }, makeChannel: { pairing in
+                SecureChannel(connection: NWConnection(host: "127.0.0.1", port: pairing == discovered ? port : 1, using: .tcp))
+            }, resolveLocalMac: { _ in
+                try? await Task.sleep(for: .milliseconds(150)); return discovered
+            }, loadAwayTicket: { _ in nil })
+        defer { model.disconnect() }
+        model.pairingText = saved.link
+        model.passcode = "fixture"
+        model.connect()
+        try await terminalEventually { server.authentications == 1 }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(model.phase, .authenticating)
+        server.acceptSession()
+        try await terminalEventually { model.phase == .connected }
+    }
+
+    func testFastSavedAddressDoesNotWaitForLocalDiscovery() async throws {
+        let ready = expectation(description: "Fast local fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "trunkline-fast-address-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pairing = try PairingDetails(host: "192.0.2.1", port: port.rawValue, fingerprint: String(repeating: "e", count: 64))
+        var cancelledDiscovery = false
+        let model = ConnectionModel(defaults: defaults, deviceIdentity: { _ in DeviceClaim(name: "Fixture device") },
+            makeChannel: { _ in SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp)) },
+            resolveLocalMac: { _ in
+                do { try await Task.sleep(for: .seconds(3)) } catch { cancelledDiscovery = true }
+                return nil
+            })
+        defer { model.disconnect() }
+        model.pairingText = pairing.link
+        model.passcode = "fixture"
+        model.connect()
+        try await terminalEventually { model.phase == .connected && cancelledDiscovery }
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture"])
+    }
+
+    func testSavedUnlockRetriesWhenMacIsFinishingPreviousSession() async throws {
+        let ready = expectation(description: "Busy host fixture")
+        let server = try TerminalCreationServer(ready: ready, sessions: [])
+        server.rejection = "This Mac is in use on another device."
+        server.rejectionCause = .hostBusy
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let port = try XCTUnwrap(server.listener.port)
+        let suite = "trunkline-saved-busy-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pairing = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "1", count: 64))
+        let model = ConnectionModel(defaults: defaults,
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture device") },
+            makeChannel: { _ in SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp)) },
+            containsSavedSecret: { $0 == SavedMac.credentialKey(pairing.fingerprint) },
+            unlockSavedSecret: { _ in Data("fixture".utf8) })
+        defer { model.disconnect() }
+        model.pairingText = pairing.link
+        await model.unlockSaved()
+        try await terminalEventually { model.diagnostic.failure == .hostBusy }
+        XCTAssertEqual(model.phase, .connecting)
+        server.rejection = nil
+        try await terminalEventually { model.phase == .connected }
+        XCTAssertEqual(server.authenticationPasscodes, ["fixture", "fixture"])
     }
 
     func testBusyRejectionArrivesBeforeChannelCloses() async throws {
@@ -1282,6 +1911,40 @@ final class CompanionClientTests: XCTestCase {
         control.sendActions(for: .touchUpInside)
         _ = terminal.resignFirstResponder()
         XCTAssertFalse(terminal.controlModifier, "Leaving input must not leave a hidden modifier armed")
+    }
+
+    func testDelayedPongKeepsConnectionWhileMacStillDeliversTerminalOutput() async throws {
+        let ready = expectation(description: "Companion fixture listening")
+        let server = try HeartbeatCompanionServer(ready: ready)
+        defer { server.stop() }
+        await fulfillment(of: [ready], timeout: fixtureStartupTimeout)
+        let suite = "trunkline-active-heartbeat-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let port = try XCTUnwrap(server.listener.port)
+        let model = ConnectionModel(defaults: defaults, heartbeatInterval: 0.025, heartbeatTimeout: 0.25,
+            deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
+                SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
+            })
+        defer { model.disconnect() }
+        model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue,
+            fingerprint: String(repeating: "a", count: 64)).link
+        model.passcode = "fixture-passcode"
+        model.connect()
+        try await terminalEventually { server.pings == 2 && model.roundTripMS != nil }
+        var outputs = 0
+        model.onTerminalData = { _, _, _ in outputs += 1 }
+        for _ in 0..<8 {
+            server.publishTerminalOutput()
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        XCTAssertEqual(model.phase, .connected)
+        XCTAssertEqual(outputs, 8)
+        XCTAssertEqual(server.pings, 2, "Keep a single outstanding RTT probe")
+        server.replyEveryPing = true
+        server.replyToOutstandingPing()
+        try await terminalEventually { server.pings > 2 }
+        XCTAssertEqual(model.phase, .connected)
     }
 
     func testSilentCompanionReconnectsAfterHeartbeatDeadline() async throws {
@@ -1553,6 +2216,89 @@ final class CompanionClientTests: XCTestCase {
         try await terminalEventually { engine.pairings == 1 }
     }
 
+    func testDesktopChecksLegacyTrustAtSavedAddressAfterLocalRediscovery() throws {
+        let original = try PairingDetails(host: "192.0.2.1", port: 47995, fingerprint: String(repeating: "e", count: 64))
+        let rediscovered = try PairingDetails(host: "mac.local", port: original.port, fingerprint: original.fingerprint)
+        let other = try PairingDetails(host: original.host, port: original.port, fingerprint: String(repeating: "f", count: 64))
+        for saved in [original, other] {
+            var requested: [String] = []
+            let engine = ControlledDesktopEngine()
+            let desktop = DesktopSession(readCertificate: { requested.append($0); return nil }, engineFactory: { engine })
+            defer { desktop.close() }
+            desktop.open(pairingLink: rediscovered.link, savedPairingLink: saved.link) { _ in }
+            XCTAssertEqual(requested.contains(DesktopTrustKey.legacy(saved)), saved == original)
+        }
+    }
+
+    func testPairedDesktopDiscoveryCanFinishBeforeCompanionAuthentication() async throws {
+        let engine = ControlledDesktopEngine()
+        engine.launchConfiguration = StreamConfiguration()
+        let pairing = try PairingDetails(host: "127.0.0.1", port: 47995, fingerprint: String(repeating: "0", count: 64))
+        let certificateKey = DesktopTrustKey.current(pairing)
+        let desktop = DesktopSession(readCertificate: { $0 == certificateKey ? Data([1]) : nil }, engineFactory: { engine })
+        defer { desktop.close() }
+        XCTAssertTrue(desktop.prepareWhileAuthenticating(pairing))
+        XCTAssertEqual(engine.loads.count, 1)
+        engine.loads[0]([["id": "1", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.hostReady }
+        XCTAssertFalse(desktop.presenting)
+        desktop.open(pairingLink: pairing.link, automaticallyOpen: true) { _ in XCTFail("Already paired") }
+        XCTAssertTrue(desktop.presenting)
+        XCTAssertEqual(engine.loads.count, 1, "Reuse discovery performed during authentication")
+    }
+
+    func testDesktopRetriesRTSPAfterTheFailedViewerDismisses() async throws {
+        let engine = ControlledDesktopEngine()
+        engine.launchConfiguration = StreamConfiguration()
+        let pairing = try PairingDetails(host: "127.0.0.1", port: 47995, fingerprint: String(repeating: "0", count: 64))
+        let desktop = DesktopSession(readCertificate: { $0 == DesktopTrustKey.current(pairing) ? Data([1]) : nil },
+                                     engineFactory: { engine })
+        defer { desktop.close() }
+        desktop.open(pairingLink: pairing.link, automaticallyOpen: true) { _ in XCTFail("Already paired") }
+        engine.loads[0]([["id": "1", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.presenting }
+
+        desktop.streamFailed("RTSP handshake timed out")
+        XCTAssertFalse(desktop.presenting)
+        XCTAssertTrue(desktop.busy)
+        XCTAssertNil(desktop.error)
+        XCTAssertEqual(engine.loads.count, 1, "Wait until the old viewer dismisses")
+        desktop.streamDismissed()
+        try await terminalEventually { engine.loads.count == 2 }
+        engine.loads[1]([["id": "1", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.presenting }
+        XCTAssertEqual(engine.launchBitrates, [4000, 4000], "RTSP retries should keep the requested video profile")
+
+        desktop.streamFailed("Temporary loss")
+        desktop.streamDismissed()
+        desktop.cancelPreparation()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(desktop.presenting)
+        XCTAssertFalse(desktop.busy)
+        XCTAssertEqual(engine.loads.count, 2, "Cancel must stop the pending retry")
+    }
+
+    func testDesktopVideoLossRestartsWithALighterStream() async throws {
+        let engine = ControlledDesktopEngine()
+        engine.launchConfiguration = StreamConfiguration()
+        let pairing = try PairingDetails(host: "127.0.0.1", port: 47995, fingerprint: String(repeating: "0", count: 64))
+        let desktop = DesktopSession(readCertificate: { $0 == DesktopTrustKey.current(pairing) ? Data([1]) : nil },
+                                     engineFactory: { engine })
+        defer { desktop.close() }
+        desktop.open(pairingLink: pairing.link, automaticallyOpen: true) { _ in XCTFail("Already paired") }
+        engine.loads[0]([["id": "1", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.presenting }
+
+        desktop.streamFailed("No usable video", videoStalled: true, appliedKbps: 3000)
+        desktop.streamDismissed()
+        try await terminalEventually { engine.loads.count == 2 }
+        engine.loads[1]([["id": "1", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.presenting }
+        XCTAssertEqual(engine.launchBitrates, [4000, 1500])
+        XCTAssertEqual(engine.launchFrameRates.last, 30)
+        XCTAssertEqual(desktop.profile, .responsive)
+    }
+
     func testRestoredDesktopOpenStartsWithoutTappingOpenAgain() async throws {
         let engine = ControlledDesktopEngine()
         let configuration = StreamConfiguration()
@@ -1584,6 +2330,48 @@ final class CompanionClientTests: XCTestCase {
         model.workspaceSection = .terminal
         model.workspaceSection = .desktop
         XCTAssertFalse(model.wantsDesktopOpen)
+    }
+
+    func testDesktopRetryRediscoversAfterLaunchFailure() async throws {
+        let engine = ControlledDesktopEngine()
+        engine.launchConfiguration = StreamConfiguration()
+        let desktop = DesktopSession(readCertificate: { _ in Data([1, 2, 3]) }, engineFactory: { engine })
+        defer { desktop.close() }
+        let link = try PairingDetails(host: "127.0.0.1", port: 47995, fingerprint: String(repeating: "e", count: 64)).link
+        desktop.open(pairingLink: link, automaticallyOpen: true) { _ in }
+        engine.loads[0]([["id": "desktop", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.presenting }
+        engine.launchFailure?("Desktop service could not launch", false)
+        XCTAssertFalse(desktop.hostReady)
+        XCTAssertFalse(desktop.presenting)
+        desktop.streamDismissed()
+        desktop.openDesktop(resetRecovery: true)
+        XCTAssertEqual(engine.loads.count, 2)
+        XCTAssertFalse(desktop.presenting)
+        engine.loads[1]([["id": "desktop", "name": "Desktop"]], nil)
+        try await terminalEventually { desktop.presenting }
+        engine.launchFailure?("Pairing rejected while launching", true)
+        XCTAssertTrue(desktop.needsRepair)
+        XCTAssertFalse(desktop.paired)
+    }
+
+    func testRejectedDesktopPairingCanBeRenewedExplicitly() async throws {
+        var engines: [ControlledDesktopEngine] = []
+        let certificate = Data([1, 2, 3])
+        let desktop = DesktopSession(readCertificate: { _ in certificate }, engineFactory: {
+            let engine = ControlledDesktopEngine(); engines.append(engine); return engine
+        })
+        defer { desktop.close() }
+        let link = try PairingDetails(host: "127.0.0.1", port: 47995, fingerprint: String(repeating: "e", count: 64)).link
+        desktop.open(pairingLink: link) { _ in }
+        XCTAssertEqual(engines[0].loads[0].certificate, certificate)
+        engines[0].loads[0](nil, "Pairing rejected", pairingRejected: true)
+        try await terminalEventually { desktop.needsRepair }
+        XCTAssertEqual(engines[0].loads.count, 1)
+        desktop.repairPairing()
+        XCTAssertNil(engines.last?.loads.first?.certificate)
+        engines.last?.loads.first?([], nil)
+        try await terminalEventually { engines.last?.pairings == 1 }
     }
 
     func testDesktopCancelClearsPairingAndCloseClearsReadiness() async throws {
@@ -1801,22 +2589,27 @@ final class CompanionClientTests: XCTestCase {
 
 private final class ControlledDesktopEngine: TrunklineStream {
     struct Discovery {
-        let completion: ([[String: String]]?, String?, Bool) -> Void
-        func callAsFunction(_ apps: [[String: String]]?, _ error: String?, _ retryable: Bool = false) {
-            completion(apps, error, retryable)
+        let certificate: Data?
+        let completion: ([[String: String]]?, String?, TrunklineDesktopDiscoveryFailure) -> Void
+        func callAsFunction(_ apps: [[String: String]]?, _ error: String?, _ retryable: Bool = false, pairingRejected: Bool = false) {
+            completion(apps, error, pairingRejected ? .pairingRejected : retryable ? .retryable : error == nil ? .none : .other)
         }
     }
     var loads: [Discovery] = []
     private(set) var pairings = 0
     var launchConfiguration: StreamConfiguration?
+    private(set) var launchBitrates: [Int32] = []
+    private(set) var launchFrameRates: [Int32] = []
     var cancellations = 0
-    override func loadHost(_ address: String, certificate: Data?, completion: @escaping ([[String: String]]?, String?, Bool) -> Void) {
-        loads.append(Discovery(completion: completion))
+    override func loadHost(_ address: String, certificate: Data?, completion: @escaping ([[String: String]]?, String?, TrunklineDesktopDiscoveryFailure) -> Void) {
+        loads.append(Discovery(certificate: certificate, completion: completion))
     }
     override func pair() { pairings += 1 }
     override func configuration(forApp appID: String, title: String, width: Int32, height: Int32, fps: Int32,
                                 bitrate: Int32, directTouch: Bool, framePacing: Bool, stats: Bool) -> StreamConfiguration? {
-        launchConfiguration
+        launchBitrates.append(bitrate)
+        launchFrameRates.append(fps)
+        return launchConfiguration
     }
     override func cancel() { cancellations += 1; super.cancel() }
 }
@@ -1902,7 +2695,7 @@ private struct TerminalKeyboardFixture: View {
     private var channel: SecureChannel?
     private(set) var pings = 0
     var replyEveryPing = false
-    init(ready: XCTestExpectation, firstReply: XCTestExpectation, closed: XCTestExpectation) throws {
+    init(ready: XCTestExpectation, firstReply: XCTestExpectation? = nil, closed: XCTestExpectation? = nil) throws {
         listener = try NWListener(using: .tcp, on: .any)
         listener.stateUpdateHandler = { state in if case .ready = state { ready.fulfill() } }
         listener.newConnectionHandler = { [weak self] connection in
@@ -1919,16 +2712,20 @@ private struct TerminalKeyboardFixture: View {
                     case .ping:
                         self.pings += 1
                         if self.pings == 1 || self.replyEveryPing { channel?.send(.pong) }
-                        if self.pings == 1 { firstReply.fulfill() }
+                        if self.pings == 1 { firstReply?.fulfill() }
                     default: break
                     }
                 }
-                if !self.replyEveryPing { channel.onClose = { _ in closed.fulfill() } }
+                if !self.replyEveryPing { channel.onClose = { _ in closed?.fulfill() } }
                 channel.start()
             }
         }
         listener.start(queue: .main)
     }
+    func publishTerminalOutput() {
+        channel?.send(.terminalOutput(id: UUID(), bytes: Data([65]), reset: false))
+    }
+    func replyToOutstandingPing() { channel?.send(.pong) }
     func stop() {
         listener.cancel()
         channel?.onClose = nil
@@ -1941,10 +2738,15 @@ private struct TerminalKeyboardFixture: View {
     let listener: NWListener
     private var channel: SecureChannel?
     private var sessions: [TerminalSessionInfo]
+    private var admission = SessionAdmission()
+    var keepAdmissionAfterDisconnect = false
+    var suppressPongsUntilNextAuthentication = false
+    private(set) var pings = 0
     var holdLists = false
     var rejection: String?
     var rejectionCause: ConnectionFailureCause?
     var dropAuthentications = 0
+    var holdAuthentication = false
     private(set) var authentications = 0
     private(set) var authenticationPasscodes: [String] = []
     private(set) var creations = 0
@@ -1961,23 +2763,33 @@ private struct TerminalKeyboardFixture: View {
         listener.newConnectionHandler = { [weak self] connection in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                let id = UUID()
                 let channel = SecureChannel(connection: connection)
                 self.channel = channel
                 channel.onClose = { _ in disconnected?.fulfill() }
                 channel.onMessage = { [weak self, weak channel] message in
                     guard let self else { return }
                     switch message {
-                    case let .authenticate(passcode, _):
+                    case let .authenticate(passcode, device):
                         self.authentications += 1
                         self.authenticationPasscodes.append(passcode)
+                        self.suppressPongsUntilNextAuthentication = false
+                        if self.keepAdmissionAfterDisconnect,
+                           self.admission.admit(id, device: device, session: device?.connectionSession,
+                                                verify: { passcode == "fixture-passcode" }) != .accepted {
+                            channel?.reject("Mac in use", cause: .hostBusy)
+                            return
+                        }
                         if self.dropAuthentications > 0 {
                             self.dropAuthentications -= 1
                             channel?.close()
                             return
                         }
                         if let rejection = self.rejection { channel?.reject(rejection, cause: self.rejectionCause) }
-                        else { channel?.send(.accepted(name: "Fixture Mac", display: .fallback)) }
-                    case .ping: channel?.send(.pong)
+                        else if !self.holdAuthentication { channel?.send(.accepted(name: "Fixture Mac", display: .fallback)) }
+                    case .ping:
+                        self.pings += 1
+                        if !self.suppressPongsUntilNextAuthentication { channel?.send(.pong) }
                     case .listTerminals:
                         if !self.holdLists { channel?.send(.terminals(self.sessions)) }
                     case .createTerminal:
@@ -1995,6 +2807,11 @@ private struct TerminalKeyboardFixture: View {
         }
         listener.start(queue: .main)
     }
+    func rejectSession(cause: ConnectionFailureCause) {
+        channel?.reject(cause.guidance, cause: cause)
+    }
+    func rejectSession(message: String) { channel?.reject(message) }
+    func acceptSession() { channel?.send(.accepted(name: "Fixture Mac", display: .fallback)) }
     func publish(_ sessions: [TerminalSessionInfo]) {
         self.sessions = sessions
         channel?.send(.terminals(sessions))

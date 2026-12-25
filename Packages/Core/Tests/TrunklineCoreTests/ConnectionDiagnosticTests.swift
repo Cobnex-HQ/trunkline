@@ -23,6 +23,10 @@ final class ConnectionDiagnosticTests: XCTestCase {
         XCTAssertEqual(ConnectionFailureCause.network(.posix(.EACCES)), .networkDenied)
         XCTAssertEqual(ConnectionFailureCause.network(.tls(-9807)), .identityUnverified)
     }
+    func testTLSFailureOnAnEstablishedChannelIsAnInterruption() {
+        XCTAssertEqual(ConnectionFailureCause.network(.tls(-9806), established: true), .interrupted)
+        XCTAssertEqual(ConnectionFailureCause.network(.tls(-9807)), .identityUnverified)
+    }
     func testNewAndOldAdmissionFailuresRemainCompatible() throws {
         enum OldMessage: Codable { case failure(String) }
         let old = try PacketCodec.decode(Data([0]) + JSONEncoder().encode(OldMessage.failure("Old host")))
@@ -31,5 +35,25 @@ final class ConnectionDiagnosticTests: XCTestCase {
         let decoded = try JSONDecoder().decode(OldMessage.self, from: packet.dropFirst(5))
         guard case let .failure(message) = decoded else { return XCTFail("Older clients must still receive the explanation") }
         XCTAssertEqual(message, "Mac in use")
+    }
+}
+final class ConnectionStartupTimingTests: XCTestCase {
+    func testRetryTimeAndFirstFrameAreMeasuredSeparately() {
+        var timing = ConnectionStartupTiming()
+        timing.begin(at: 10)
+        timing.beginAttempt(at: 10.1)
+        timing.beginAttempt(at: 11)
+        timing.secure(at: 11.2)
+        timing.authenticate(at: 11.3)
+        timing.requestDesktop(at: 12)
+        timing.showFirstFrame(at: 12.4)
+        timing.showFirstFrame(at: 12.8)
+        XCTAssertEqual(timing.secureMS, 1200)
+        XCTAssertEqual(timing.authenticationMS, 100)
+        XCTAssertEqual(timing.firstFrameMS, 400)
+        timing.beginAttempt(at: 13)
+        XCTAssertNil(timing.secureMS)
+        XCTAssertNil(timing.authenticationMS)
+        XCTAssertNil(timing.firstFrameMS)
     }
 }

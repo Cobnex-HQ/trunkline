@@ -222,6 +222,8 @@ targets:
           - trunkline
           CFBundleURLName: com.trunkline.pair
         ITSAppUsesNonExemptEncryption: true
+        NSBonjourServices:
+        - _trunkline._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UISupportedInterfaceOrientations~ipad:
@@ -233,6 +235,8 @@ targets:
     info:
       path: .build/generated/MacHost-Info.plist
       properties:
+        NSBonjourServices:
+        - _trunkline._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     type: application
@@ -243,6 +247,7 @@ targets:
     - Apps/Shared
     - Engines/MacClient
     - Apps/iOS/Features/Controls/ClientControls.swift
+    - Apps/iOS/Features/Files/ClientFiles.swift
     - Apps/iOS/Features/Connection/ConnectionDiagnosticsView.swift
     - Vendor/MoonlightSource/Limelight/Crypto/mkcert.c
     - Vendor/MoonlightSource/Limelight/Stream/StreamConfiguration.m
@@ -285,6 +290,15 @@ targets:
         INFOPLIST_KEY_NSAppleEventsUsageDescription: Allow confirmed restart, shutdown
           and logout requests from your paired iPhone or iPad.
     postBuildScripts:
+    - name: Bundle local development refresh helper
+      script: |
+        set -eu
+        target="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/refresh_ios.py"
+        if [ "$CONFIGURATION" = Debug ]; then
+          mkdir -p "$(dirname "$target")"
+          cp "$SRCROOT/Scripts/refresh_ios.py" "$target"
+        fi
+      basedOnDependencyAnalysis: false
     - name: Bundle terminal launcher
       script: /bin/sh "$SRCROOT/Scripts/bundle-terminal.sh"
       basedOnDependencyAnalysis: false

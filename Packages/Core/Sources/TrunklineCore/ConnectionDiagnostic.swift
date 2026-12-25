@@ -5,13 +5,13 @@ public enum ConnectionFailureCause: String, Codable, Sendable {
     case networkUnavailable, networkDenied, addressNotFound, notListening, unreachable
     case identityUnverified, authenticationRejected, authenticationTimeout, hostBusy, rateLimited
     case deviceApprovalRequired, deviceRevoked
-    case directRouteUnavailable, clientBusy, interrupted, unknown
+    case directRouteUnavailable, clientBusy, interrupted, sessionExpired, unknown
     public init(from decoder: Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
     }
-    public static func network(_ error: NWError) -> Self {
+    public static func network(_ error: NWError, established: Bool = false) -> Self {
         switch error {
-        case .tls: return .identityUnverified
+        case .tls: return established ? .interrupted : .identityUnverified
         case .dns: return .addressNotFound
         case let .posix(code):
             switch code {
@@ -41,6 +41,7 @@ public enum ConnectionFailureCause: String, Codable, Sendable {
         case .clientBusy: "Away access already open"
         case .directRouteUnavailable: "Direct route unavailable"
         case .interrupted: "Connection interrupted"
+        case .sessionExpired: "Session expired"
         case .unknown: "Connection failed"
         }
     }
@@ -61,6 +62,7 @@ public enum ConnectionFailureCause: String, Codable, Sendable {
         case .clientBusy: "Close the Away connection in the other window before opening another."
         case .directRouteUnavailable: "A direct route was not established. Check that the Mac is awake, online and sharing with Away enabled. These networks may block a direct connection."
         case .interrupted: "The connection stopped responding. Check both networks and reconnect."
+        case .sessionExpired: "Session expired. Connect again."
         case .unknown: "The cause could not be confirmed. Check the error shown by the app and the Mac’s sharing status."
         }
     }
@@ -84,5 +86,41 @@ public struct ConnectionDiagnostic: Equatable, Sendable {
     public var explanation: String { failure?.guidance ?? "No failure recorded for this attempt." }
     public var report: String {
         "Trunkline connection report\nRoute: \(route.rawValue)\nLast stage: \(stage.rawValue)\nLast result: \(failure?.title ?? stage.rawValue)\n\(explanation)"
+    }
+}
+
+/// Monotonic timestamps kept for the current startup. Reports only elapsed times.
+public struct ConnectionStartupTiming: Equatable, Sendable {
+    private var started: TimeInterval?
+    private var secured: TimeInterval?
+    private var accepted: TimeInterval?
+    private var desktopRequested: TimeInterval?
+    private var firstFrame: TimeInterval?
+
+    public init() {}
+    public var secureMS: Int? { elapsed(from: started, to: secured) }
+    public var authenticationMS: Int? { elapsed(from: secured, to: accepted) }
+    public var firstFrameMS: Int? { elapsed(from: desktopRequested, to: firstFrame) }
+
+    public mutating func begin(at now: TimeInterval) {
+        self = Self()
+        started = now
+    }
+    public mutating func beginAttempt(at now: TimeInterval) {
+        if started == nil || accepted != nil { begin(at: now) }
+        secured = nil
+        desktopRequested = nil
+        firstFrame = nil
+    }
+    public mutating func secure(at now: TimeInterval) { secured = now }
+    public mutating func authenticate(at now: TimeInterval) { accepted = now }
+    public mutating func requestDesktop(at now: TimeInterval) { desktopRequested = now; firstFrame = nil }
+    public mutating func showFirstFrame(at now: TimeInterval) {
+        guard desktopRequested != nil, firstFrame == nil else { return }
+        firstFrame = now
+    }
+    private func elapsed(from start: TimeInterval?, to end: TimeInterval?) -> Int? {
+        guard let start, let end, end >= start else { return nil }
+        return Int(((end - start) * 1000).rounded())
     }
 }

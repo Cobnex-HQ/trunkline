@@ -1,0 +1,4 @@
+<resources>
+    <string name="upload">Upload</string>
+    <string name="upload_root">Upload to shared root</string>
+</resources>

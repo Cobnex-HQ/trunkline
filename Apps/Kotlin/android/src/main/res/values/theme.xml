@@ -1,0 +1,33 @@
+<resources>
+    <style name="Theme.Trunkline" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <style name="TrunklineLight" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">#3157A7</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorPrimaryContainer">#DAE2FF</item>
+        <item name="colorOnPrimaryContainer">#163E87</item>
+        <item name="colorSecondaryContainer">#D6E5FF</item>
+        <item name="colorOnSecondaryContainer">#1E4270</item>
+        <item name="colorSurface">#F9F9FF</item>
+        <item name="colorSurfaceContainer">#EDEFF8</item>
+        <item name="colorSurfaceContainerLow">#F2F3FC</item>
+        <item name="colorSurfaceContainerLowest">#FFFFFF</item>
+        <item name="colorOnSurface">#191C24</item>
+        <item name="colorOnSurfaceVariant">#444752</item>
+    </style>
+    <style name="TrunklineDark" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#B0C6FF</item>
+        <item name="colorOnPrimary">#002D6E</item>
+        <item name="colorPrimaryContainer">#18438F</item>
+        <item name="colorOnPrimaryContainer">#DAE2FF</item>
+        <item name="colorSecondaryContainer">#32496B</item>
+        <item name="colorOnSecondaryContainer">#D6E5FF</item>
+        <item name="colorSurface">#11131B</item>
+        <item name="colorSurfaceContainer">#1D202A</item>
+        <item name="colorSurfaceContainerLow">#191C24</item>
+        <item name="colorSurfaceContainerLowest">#0C0F16</item>
+        <item name="colorOnSurface">#E2E3EE</item>
+        <item name="colorOnSurfaceVariant">#C4C6D2</item>
+    </style>
+</resources>

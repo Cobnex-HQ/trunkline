@@ -1,7 +1,7 @@
 import Foundation
 
 /// Uses fresh video-loss samples, not loopback RTT or static desktop frame rate.
-/// Decrease after two bad samples. Recover only after 20 healthy seconds.
+/// Decrease after two bad samples. Respond sooner to severe loss and recover slowly.
 public struct AdaptiveStreamPolicy: Sendable {
     public private(set) var currentKbps: Int
     public let maximumKbps: Int
@@ -9,9 +9,9 @@ public struct AdaptiveStreamPolicy: Sendable {
     private var lastChange = -Double.infinity
     private var healthySince: Double?
     private var badSamples = 0
-    public init(maximumKbps: Int) {
+    public init(maximumKbps: Int, appliedKbps: Int? = nil) {
         self.maximumKbps = max(1000, min(100_000, maximumKbps))
-        currentKbps = self.maximumKbps
+        currentKbps = max(1000, min(self.maximumKbps, appliedKbps ?? self.maximumKbps))
     }
     public mutating func observe(loss: Double, sampleTime: Double, now: Double) -> Int? {
         guard loss.isFinite, (0...1).contains(loss), sampleTime.isFinite, now.isFinite,
@@ -22,8 +22,10 @@ public struct AdaptiveStreamPolicy: Sendable {
         if loss >= 0.03 {
             healthySince = nil
             badSamples += 1
-            guard badSamples >= 2, now - lastChange >= 10 else { return nil }
-            return change(to: max(1000, currentKbps * 7 / 10), at: now)
+            let severe = loss >= 0.12
+            guard badSamples >= 2, now - lastChange >= (severe ? 4 : 10) else { return nil }
+            let target = severe ? currentKbps / 2 : currentKbps * 7 / 10
+            return change(to: max(1000, target), at: now)
         }
         badSamples = 0
         guard loss <= 0.005 else { healthySince = nil; return nil }

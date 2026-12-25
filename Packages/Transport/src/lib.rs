@@ -138,15 +138,19 @@ pub fn client(
     expected: Option<PeerId>,
     discovery: bool,
 ) -> anyhow::Result<Swarm<Client>> {
-    Ok(libp2p::SwarmBuilder::with_existing_identity(key)
+    let builder = libp2p::SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(
             tcp::Config::default().nodelay(true),
             noise::Config::new,
             yamux::Config::default,
         )?
-        .with_quic()
-        .with_dns()?
+        .with_quic();
+    // On iOS, resolving helper hostnames through the OS avoids parsing DNS server
+    // addresses ourselves. Hotspots can supply scoped IPv6 nameservers.
+    #[cfg(not(target_os = "ios"))]
+    let builder = builder.with_dns()?;
+    Ok(builder
         .with_relay_client(noise::Config::new, yamux::Config::default)?
         .with_behaviour(|key, relay| {
             let peer = key.public().to_peer_id();
@@ -195,6 +199,7 @@ pub fn local_helper() -> anyhow::Result<Swarm<Helper>> {
             noise::Config::new,
             yamux::Config::default,
         )?
+        .with_quic()
         .with_behaviour(|key| Helper {
             relay: relay::Behaviour::new(key.public().to_peer_id(), relay::Config::default()),
             identify: identify::Behaviour::new(identify::Config::new(

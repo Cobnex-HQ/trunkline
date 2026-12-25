@@ -29,10 +29,10 @@ struct HostSharingView: View {
                     Spacer(minLength: 16)
                     if model.isStarting {
                         ProgressView().controlSize(.small)
-                        Button("Cancel") { model.stop() }
+                        Button("Cancel") { model.disableSharing() }
                     } else {
                         Toggle("Share this Mac", isOn: Binding(get: { model.isRunning }, set: { enabled in
-                            if enabled { Task { await model.start() } }
+                            if enabled { Task { await model.enableSharing() } }
                             else { model.requestTurnOffSharing() }
                         }))
                         .toggleStyle(.switch).labelsHidden()
@@ -100,7 +100,7 @@ struct HostSharingView: View {
                 }
                 Section {
                     LabeledContent("Local network", value: "Available")
-                    Toggle("Away access · Beta", isOn: Binding(get: { model.away.enabled }, set: { enabled in
+                    Toggle("Allow connections from outside this network", isOn: Binding(get: { model.away.enabled }, set: { enabled in
                         if enabled { model.away.enable() } else { model.requestDisableAway() }
                     }))
                     if model.away.enabled && model.away.ticket == nil && !model.away.busy {
@@ -109,7 +109,7 @@ struct HostSharingView: View {
                 } header: { Text("Network") } footer: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(model.away.status)
-                        if model.away.enabled { Text("Use the updated pairing link or QR code. Direct access depends on both networks.") }
+                        if model.away.enabled { Text("Paired devices connect automatically when a direct path is available.") }
                     }
                 }
             }
@@ -182,7 +182,7 @@ struct HostSharingView: View {
             Button(initialSetup ? "Save and turn on sharing" : "Change passcode…") {
                 if model.savePasscode(passcode) {
                     passcode = ""; confirmation = ""
-                    if initialSetup { Task { await model.start() } }
+                    if initialSetup { Task { await model.enableSharing() } }
                 }
             }
             .disabled(!(8...64).contains(passcode.utf8.count) || passcode != confirmation)

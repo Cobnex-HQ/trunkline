@@ -159,7 +159,7 @@ actor MacControls {
         return try await onAccessibilityThread(pid: pid, operation)
     }
 
-    func perform(_ request: MacControlRequest, selectDesktopDisplay: (@Sendable (String) async throws -> Void)? = nil, setDesktopBitrate: (@Sendable (UInt64, Int) async throws -> Void)? = nil) async -> MacControlResult {
+    func perform(_ request: MacControlRequest, createTabletDesktop: (@Sendable (TabletDesktop) async throws -> Void)? = nil, selectDesktopDisplay: (@Sendable (String) async throws -> Void)? = nil, setDesktopBitrate: (@Sendable (UInt64, Int) async throws -> Void)? = nil) async -> MacControlResult {
         if let previous = recent[request.id] { return previous }
         let result: MacControlResult
         do {
@@ -168,6 +168,9 @@ actor MacControls {
             case let .desktopBitrate(session, kbps):
                 guard let setDesktopBitrate else { throw MacControlError.unavailable }
                 try await setDesktopBitrate(session, kbps)
+            case let .tabletDesktop(size):
+                guard let createTabletDesktop else { throw MacControlError.unavailable }
+                try await createTabletDesktop(size)
             case let .desktopDisplay(id):
                 guard let selectDesktopDisplay else { throw MacControlError.unavailable }
                 try await selectDesktopDisplay(id)

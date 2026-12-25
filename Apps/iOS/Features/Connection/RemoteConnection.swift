@@ -60,14 +60,18 @@ final class RemoteConnection {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let event = object["event"] as? String else { return }
         #if DEBUG
-        if ["tunnel_ready", "tunnel_lost", "native_error", "setup_retry"].contains(event) {
+        if ["session_starting", "setup_attempt", "hole_punch", "tunnel_ready", "tunnel_lost", "setup_retry"].contains(event) {
             print("TRUNKLINE_REMOTE " + event); fflush(stdout)
         }
         #endif
         if event == "tunnel_ready" { let callback = ready; ready = nil; callback?.resume() }
         if event == "tunnel_lost" { fail("The direct connection was interrupted.") }
         if event == "native_error", let detail = object["details"] as? [String: Any] {
-            fail(detail["error"] as? String ?? "Could not establish a direct connection.")
+            let message = detail["error"] as? String ?? "Could not establish a direct connection."
+            #if DEBUG
+            print("TRUNKLINE_REMOTE native_error \(message)"); fflush(stdout)
+            #endif
+            fail(message)
         }
     }
     private func fail(_ message: String) {

@@ -13,8 +13,11 @@ public final class SecureChannel {
     public private(set) var failureCause: ConnectionFailureCause?
     private let connection: NWConnection
     private var parser = PacketParser()
+    public var portableMediaEnabled = false
+    public var mediaBacklogged: Bool { pendingBytes > 512 * 1024 }
     private var pendingBytes = 0
     private var closed = false
+    private var established = false
     private var timeout: DispatchWorkItem?
     public init(connection: NWConnection) { self.connection = connection }
     public convenience init(pairing: PairingDetails) {
@@ -36,8 +39,10 @@ public final class SecureChannel {
             MainActor.assumeIsolated {
             guard let self else { return }
             switch state {
-            case .ready: self.timeout?.cancel(); self.onReady?(); self.onReady = nil; self.receive()
-            case let .failed(error): self.close(error.localizedDescription, diagnostic: .network(error))
+            case .ready:
+                self.established = true
+                self.timeout?.cancel(); self.onReady?(); self.onReady = nil; self.receive()
+            case let .failed(error): self.networkFailed(error)
             case .cancelled: self.close("Disconnected")
             default: break
             }
@@ -47,7 +52,7 @@ public final class SecureChannel {
     }
     public func send(_ message: WireMessage) {
         guard !closed else { return }
-        guard CompanionTransportPolicy.allows(message) else { close("Desktop traffic requires the desktop connection."); return }
+        guard CompanionTransportPolicy.allows(message, portable: self.portableMediaEnabled) else { close("Desktop traffic requires the desktop connection."); return }
         do {
             let data = try PacketCodec.encode(message)
             guard pendingBytes + data.count <= 8 * 1024 * 1024 else { close("Network too slow. Reconnect on a faster connection."); return }
@@ -56,7 +61,7 @@ public final class SecureChannel {
                 MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pendingBytes -= data.count
-                if let error { self.close(error.localizedDescription, diagnostic: .network(error)) }
+                if let error { self.networkFailed(error) }
                 }
             })
         } catch { close(error.localizedDescription) }
@@ -83,16 +88,19 @@ public final class SecureChannel {
         onClose = nil; onMessage = nil; onReady = nil
         callback?(reason)
     }
+    private func networkFailed(_ error: NWError) {
+        close(error.localizedDescription, diagnostic: .network(error, established: established))
+    }
     private func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, complete, error in
             MainActor.assumeIsolated {
             guard let self, !self.closed else { return }
             do {
                 if let data { for message in try self.parser.append(data) {
-                    guard CompanionTransportPolicy.allows(message) else { self.close("Desktop traffic requires the desktop connection."); return }
+                    guard CompanionTransportPolicy.allows(message, portable: self.portableMediaEnabled) else { self.close("Desktop traffic requires the desktop connection."); return }
                     self.onMessage?(message)
                 } }
-                if let error { self.close(error.localizedDescription, diagnostic: .network(error)) }
+                if let error { self.networkFailed(error) }
                 else if complete { self.close() }
                 else { self.receive() }
             } catch { self.close("Invalid network data.") }

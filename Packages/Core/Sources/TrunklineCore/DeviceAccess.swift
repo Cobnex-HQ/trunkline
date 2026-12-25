@@ -7,6 +7,8 @@ public struct DeviceClaim: Codable, Equatable, Sendable {
     public let id: UUID
     public let secret: UUID
     public let name: String
+    public var receivesAwayTicket: Bool?
+    public var connectionSession: UUID?
     public init(id: UUID = UUID(), secret: UUID = UUID(), name: String) {
         self.id = id; self.secret = secret; self.name = name
     }

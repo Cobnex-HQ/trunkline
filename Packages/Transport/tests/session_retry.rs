@@ -1,6 +1,8 @@
-use libp2p::PeerId;
+use futures::StreamExt;
+use libp2p::{PeerId, core::multiaddr::Protocol, swarm::SwarmEvent};
 use std::{
     io::{BufRead, BufReader},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -8,34 +10,54 @@ use std::{
 
 struct Session {
     child: Child,
-    directory: std::path::PathBuf,
+    directory: Option<PathBuf>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.directory);
+        if let Some(directory) = &self.directory {
+            let _ = std::fs::remove_dir_all(directory);
+        }
     }
 }
 
 // Exercise the shipped session command, not a second implementation of its
 // retry policy. The offline helper uses only loopback and temporary identities.
 fn offline_session(mode: &str) -> (Session, mpsc::Receiver<(Instant, String)>) {
-    let directory = std::env::temp_dir().join(format!("trunkline-retry-{}", PeerId::random()));
-    trunkline_p2p_probe::pair(&directory).unwrap();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
     let helper = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::random());
+    let directory = pair();
+    let (mut session, events) = start_session(mode, &helper, directory.join("phone.json"));
+    session.directory = Some(directory);
+    (session, events)
+}
+
+fn pair() -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("trunkline-retry-{}", PeerId::random()));
+    trunkline_p2p_probe::pair(&directory).unwrap();
+    directory
+}
+
+fn start_session(
+    mode: &str,
+    helper: &str,
+    config: PathBuf,
+) -> (Session, mpsc::Receiver<(Instant, String)>) {
     let child = Command::new(env!("CARGO_BIN_EXE_trunkline-p2p-probe"))
         .args(["session", "--config"])
-        .arg(directory.join("phone.json"))
-        .args(["--helper", &helper, "--mode", mode])
+        .arg(config)
+        .args(["--helper", helper, "--mode", mode])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut session = Session { child, directory };
+    let mut session = Session {
+        child,
+        directory: None,
+    };
     let output = session.child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -46,6 +68,131 @@ fn offline_session(mode: &str) -> (Session, mpsc::Receiver<(Instant, String)>) {
         }
     });
     (session, rx)
+}
+
+#[tokio::test]
+async fn away_setup_observes_both_helper_transports_when_available() {
+    let mut helper = trunkline_p2p_probe::local_helper().unwrap();
+    let peer = *helper.local_peer_id();
+    helper
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    let tcp = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = helper.select_next_some().await {
+            break address;
+        }
+    };
+    let Some(Protocol::Tcp(port)) = tcp.iter().last() else {
+        panic!("Expected TCP listener")
+    };
+    let quic = format!("/ip4/127.0.0.1/udp/{port}/quic-v1");
+    helper.listen_on(quic.parse().unwrap()).unwrap();
+    helper.add_external_address(tcp);
+    loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = helper.select_next_some().await {
+            if address.to_string() == quic {
+                helper.add_external_address(address);
+                break;
+            }
+        }
+    }
+    let helper_task = tokio::spawn(async move { while helper.next().await.is_some() {} });
+    tokio::task::spawn_blocking(move || {
+        let directory = pair();
+        let (mut session, events) = start_session(
+            "listen",
+            &format!("{quic}/p2p/{peer}"),
+            directory.join("mac.json"),
+        );
+        session.directory = Some(directory);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut observations = std::collections::HashSet::new();
+        while let Ok((_, line)) = events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if event["event"] == "helper_observed" {
+                observations.insert(event["details"]["transport"].as_str().unwrap().to_owned());
+            }
+            if event["event"] == "remote_waiting" { break; }
+        }
+        assert!(observations.contains("tcp") && observations.contains("quic"),
+            "The Mac should collect TCP and QUIC observations before accepting setup: {observations:?}");
+    }).await.unwrap();
+    helper_task.abort();
+}
+
+#[tokio::test]
+async fn saved_quic_address_can_set_up_a_direct_session_through_a_tcp_only_helper() {
+    let mut helper = trunkline_p2p_probe::local_helper().unwrap();
+    let peer = *helper.local_peer_id();
+    helper
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    let port = loop {
+        if let SwarmEvent::NewListenAddr { mut address, .. } = helper.select_next_some().await {
+            helper.add_external_address(address.clone());
+            if let Some(Protocol::Tcp(port)) = address.pop() {
+                break port;
+            }
+        }
+    };
+    let helper_task = tokio::spawn(async move { while helper.next().await.is_some() {} });
+    let ticket = format!("/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{peer}");
+    tokio::task::spawn_blocking(move || {
+        let directory = pair();
+        let (mut host, events) = start_session("listen", &ticket, directory.join("mac.json"));
+        let phone_config = directory.join("phone.json");
+        host.directory = Some(directory);
+        let (_, reservation) = wait_for(&events, "remote_waiting");
+        assert_eq!(
+            reservation["details"]["helper"],
+            format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}")
+        );
+        let (_phone, phone_events) = start_session("dial", &ticket, phone_config);
+        let (initial, _) = wait_for(&phone_events, "setup_attempt");
+        let (circuit, _) = wait_for(&phone_events, "setup_attempt");
+        assert!(
+            circuit.duration_since(initial) < Duration::from_millis(1800),
+            "A successful helper connection should start direct setup without waiting for retry backoff"
+        );
+        // A simultaneous TCP open can hit EADDRINUSE on one peer. The other
+        // dial has a 10s timeout before DCUtR retries. Keep the fast setup
+        // assertion above and give both ends one shared recovery deadline.
+        let deadline = circuit + Duration::from_secs(15);
+        for (rx, host_side) in [(&events, true), (&phone_events, false)] {
+            let (at, ready) = wait_until(rx, "tunnel_ready", deadline);
+            assert!(at <= deadline);
+            assert_eq!(ready["details"]["direct_only"], true);
+            assert_eq!(ready["details"]["host"], host_side);
+        }
+    })
+    .await
+    .unwrap();
+    helper_task.abort();
+}
+
+fn wait_for(
+    events: &mpsc::Receiver<(Instant, String)>,
+    expected: &str,
+) -> (Instant, serde_json::Value) {
+    wait_until(events, expected, Instant::now() + Duration::from_secs(8))
+}
+
+fn wait_until(
+    events: &mpsc::Receiver<(Instant, String)>,
+    expected: &str,
+    deadline: Instant,
+) -> (Instant, serde_json::Value) {
+    let mut received = Vec::new();
+    while let Ok((at, line)) =
+        events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if event["event"] == expected {
+            return (at, event);
+        }
+        received.push(line);
+    }
+    panic!("Expected {expected}, received {received:?}");
 }
 
 #[test]

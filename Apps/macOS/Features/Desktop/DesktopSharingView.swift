@@ -8,16 +8,36 @@ import ApplicationServices
 struct DesktopSharingView: View {
     @ObservedObject var engine: DesktopHost
     let enabled: Bool
+    let restartDesktop: @MainActor () async -> Void
     @State private var revoke = false
     @State private var permissions = false
     @State private var selectingDisplay = false
     @State private var displayError: String?
     @State private var restart = false
     @State private var stop = false
+    @AppStorage("portablePreview") private var preview = false
+    @AppStorage("portableNative") private var nativeStream = false
+    @AppStorage("portableSound") private var sound = false
+    @AppStorage("portableInput") private var remoteInput = false
+    @AppStorage("portableClicks") private var clicks = false
     @State private var inputAllowed = CGPreflightPostEventAccess()
 
     var body: some View {
         Group {
+            Section("Android, Windows and Linux") {
+                Toggle("Share the primary screen with paired clients", isOn: $preview)
+                    .onChange(of: preview) { _, value in if !value { clicks = false; nativeStream = false; sound = false; remoteInput = false } }
+                if preview {
+                    Toggle("Allow left clicks", isOn: $clicks).disabled(!inputAllowed)
+                    Toggle("Allow native Android streaming", isOn: $nativeStream)
+                    if nativeStream {
+                        Toggle("Share system audio", isOn: $sound)
+                        Toggle("Allow keyboard and pointer control", isOn: $remoteInput).disabled(!inputAllowed)
+                    }
+                    Text("Reconnect after changing permissions. Android streams the primary display or a dedicated tablet display. Screen Recording permission is required.")
+                        .foregroundStyle(.secondary)
+                }
+            }.disabled(!engine.desktopEnabled)
             Section("Desktop sharing") {
                 HStack {
                     if engine.starting { ProgressView().controlSize(.small) }
@@ -28,7 +48,7 @@ struct DesktopSharingView: View {
                         .foregroundStyle(.secondary)
                 }
                 if !engine.running && !engine.starting {
-                    Button("Prepare desktop") { Task { await engine.restart() } }
+                    Button("Prepare desktop") { Task { await restartDesktop() } }
                         .disabled(!enabled)
                 }
                 if let error = engine.error {
@@ -96,7 +116,7 @@ struct DesktopSharingView: View {
             inputAllowed = CGPreflightPostEventAccess()
         }
         .confirmationDialog("Restart desktop access?", isPresented: $restart, titleVisibility: .visible) {
-            Button("Restart") { Task { await engine.restart() } }
+            Button("Restart") { Task { await restartDesktop() } }
         } message: { Text("Any active desktop session will disconnect.") }
         .confirmationDialog("Stop desktop access?", isPresented: $stop, titleVisibility: .visible) {
             Button("Stop", role: .destructive) { engine.setEnabled(false) }

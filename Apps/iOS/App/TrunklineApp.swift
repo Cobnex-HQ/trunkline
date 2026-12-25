@@ -30,6 +30,7 @@ private enum WorkspaceModels {
 @MainActor
 struct WorkspaceScene: View {
     @StateObject private var model: ConnectionModel
+    @State private var streamPortable = false
     @State private var activationTask: Task<Void, Never>?
     init(initialMacID: String? = nil) {
         _model = StateObject(wrappedValue: WorkspaceModels.make(macID: initialMacID))
@@ -56,7 +57,17 @@ struct WorkspaceScene: View {
     }
     private var workspaceContent: some View {
         Group {
-            if model.phase == .connected { ConnectedTabs(model: model) }
+            if model.phase == .connected && model.portable.enabled {
+                if streamPortable {
+                    VStack {
+                        Button("Back to preview") { streamPortable = false }
+                        DesktopView(model: model)
+                    }.onDisappear { streamPortable = false }
+                } else {
+                    PortableDesktopView(viewer: model.portable, name: model.name, files: model.files,
+                                        openStream: { streamPortable = true }, send: model.send, disconnect: model.disconnect)
+                }
+            } else if model.phase == .connected { ConnectedTabs(model: model) }
             else if model.shouldShowReconnect {
                 ConnectionLoadingView(message: model.connectionStatus.isEmpty ? "Reconnecting to your Mac…" : model.connectionStatus) {
                     model.disconnect()
@@ -73,11 +84,12 @@ struct WorkspaceScene: View {
                 model.startRouteMonitoring()
                 #if DEBUG
                 if let raw = ProcessInfo.processInfo.environment["TRUNKLINE_PAIRING_IMPORT"], let url = URL(string: raw) {
-                    model.receivePairingLink(url); model.useAwayAccess = true
+                    model.receivePairingLink(url)
                 }
                 #endif
             }
-            .background(WindowFocusReader(changed: { model.setWindowFocused($0) }, disconnected: suspendConnection))
+            .background(WindowFocusReader(changed: { model.setWindowFocused($0) },
+                                          disconnected: { suspendConnection(keepConnectionBriefly: false) }))
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("TrunklineDesktopStopped"))) { _ in model.refreshAwakeState() }
             .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in model.refreshSavedMacs() }
             .tint(Color("AccentColor"))
@@ -102,20 +114,14 @@ struct WorkspaceScene: View {
                 guard model.phase == .setup else { return }
                 model.receivePairingLink(url)
             }
-            .alert("Use Away access?", isPresented: $model.offerAwayAccess) {
-                Button("Use Away") { model.chooseAwayAccess() }
-                Button("Stay local", role: .cancel) {}
-            } message: {
-                Text("Your Mac isn’t reachable locally on this network. Try Away access, including on another Wi-Fi network.")
-            }
             .alert("Connection", isPresented: Binding(get: { model.phase == .connected && model.error != nil }, set: { if !$0 { model.error = nil } })) {
                 Button("OK") { model.error = nil }
             } message: { Text(model.error ?? "") }
     }
 
-    private func suspendConnection() {
+    private func suspendConnection(keepConnectionBriefly: Bool = true) {
         activationTask?.cancel()
         activationTask = nil
-        model.applicationDidEnterBackground()
+        model.applicationDidEnterBackground(keepConnectionBriefly: keepConnectionBriefly)
     }
 }

@@ -11,32 +11,21 @@ import TrunklineCore
 final class ConnectionModel: ObservableObject {
     enum Phase { case setup, connecting, authenticating, connected }
     @Published var phase: Phase = .setup
-    @Published var useAwayAccess: Bool {
-        didSet {
-            defaults.set(useAwayAccess, forKey: "use-away-access")
-            if let pairing = try? PairingDetails.parse(pairingText) {
-                macStore.save(pairing, away: useAwayAccess); savedMacs = macStore.macs
-            }
-            if useAwayAccess { offerAwayAccess = false; cancelLocalProbe() }
-        }
-    }
     @Published private(set) var savedMacs: [SavedMac] = []
     private var macStore: SavedMacStore
     private var savedMacRefreshPending = false
     var preferences: MacPreferencesStore { MacPreferencesStore(defaults: defaults) }
     var selectedMacID: String? { (try? PairingDetails.parse(pairingText))?.fingerprint }
-    @Published var offerAwayAccess = false
     @Published var connectionStatus = ""
     private var remote: RemoteConnection?
-    private var preparing: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
+    private var recoveryDeadlineTask: Task<Void, Never>?
+    private var lastRecoveryFailure: (message: String, diagnostic: ConnectionDiagnostic)?
+    @Published private(set) var isReconnectPaused = false
     private let retryDelays: [Duration] = [.milliseconds(400), .seconds(1), .seconds(2), .seconds(8), .seconds(15), .seconds(30)]
     private var retryCount = 0
     private(set) var sessionPairingLink = ""
-    var hasAwayAccess: Bool {
-        guard let pairing = try? PairingDetails.parse(pairingText) else { return false }
-        return pairing.remote != nil || SecretStore.contains(RemoteAccessTicket.storageKey(pairing.fingerprint))
-    }
+    var isUsingAwayAccess: Bool { diagnostic.route == .away }
     @Published var pairingRequestID = UUID()
     var openPairingScanner = false
     @Published var pairingText: String
@@ -44,9 +33,12 @@ final class ConnectionModel: ObservableObject {
     @Published var rememberPasscode = false
     @Published var name = "Your Mac"
     @Published var diagnostic = ConnectionDiagnostic()
+    @Published private(set) var startupTiming = ConnectionStartupTiming()
+    private(set) var preparedDesktop: DesktopSession?
     @Published var error: String?
     @Published var roundTripMS: Int?
     private(set) var roundTripTime: TimeInterval?
+    let portable = PortableViewer()
     @Published var desktopDisplay = DesktopDisplay.fallback
     @Published var sessions: [TerminalSessionInfo] = []
     @Published var selectedTerminalID: UUID?
@@ -59,7 +51,7 @@ final class ConnectionModel: ObservableObject {
         return desktopResumeMacID == selectedMacID
     }
     var shouldShowReconnect: Bool {
-        guard phase != .connected else { return false }
+        guard phase != .connected, !isReconnectPaused else { return false }
         if let resume = resumeConnection, resume.pairingLink == pairingText,
            resume.authenticated || resume.usedSavedPasscode { return true }
         return isUnlockingSaved || canResumeSavedLaunch ||
@@ -68,11 +60,13 @@ final class ConnectionModel: ObservableObject {
     // Keep the connection credential only for this app process. Persistent
     // credentials remain in the user-presence-protected Keychain.
     private struct ResumeConnection {
+        let sessionID = UUID()
         let pairingLink: String
         let passcode: String
         var rememberPasscode: Bool
         let usedSavedPasscode: Bool
         var authenticated = false
+        var localPairing: PairingDetails?
         var terminalID: UUID?
     }
     private var resumeConnection: ResumeConnection?
@@ -167,16 +161,34 @@ final class ConnectionModel: ObservableObject {
     private let defaults: UserDefaults
     private let heartbeatInterval: TimeInterval
     private let heartbeatTimeout: TimeInterval
+    private let backgroundConnectionGrace: Duration
+    private let terminalBackgroundConnectionGrace: Duration
+    private let recoveryTimeout: Duration
+    private let authenticationTimeout: Duration
     private let terminalCreationTimeout: TimeInterval
     private let terminalCloseTimeout: TimeInterval
     private let deviceIdentity: @MainActor (String) throws -> DeviceClaim
     private let makeChannel: @MainActor (PairingDetails) -> SecureChannel
+    private let resolveLocalMac: @MainActor (PairingDetails) async -> PairingDetails?
+    private let loadAwayTicket: @MainActor (String) throws -> RemoteAccessTicket?
+    private let startAwayTunnel: @MainActor (RemoteConnection, RemoteAccessTicket) async throws -> Void
     private let containsSavedSecret: (String) -> Bool
     private let unlockSavedSecret: @MainActor (String) async throws -> Data?
     init(defaults: UserDefaults = .standard, automaticallyResume: Bool = true, resumeStorageKey: String = "resume-mac-id", heartbeatInterval: TimeInterval = 5,
-         heartbeatTimeout: TimeInterval = 15, terminalCreationTimeout: TimeInterval = 15, terminalCloseTimeout: TimeInterval = 10,
+         heartbeatTimeout: TimeInterval = 15, backgroundConnectionGrace: Duration = .seconds(12),
+         terminalBackgroundConnectionGrace: Duration = .seconds(30),
+         recoveryTimeout: Duration = .seconds(55), authenticationTimeout: Duration = .seconds(12),
+         terminalCreationTimeout: TimeInterval = 15, terminalCloseTimeout: TimeInterval = 10,
          deviceIdentity: @escaping @MainActor (String) throws -> DeviceClaim = { try DeviceIdentity.claim(macID: $0, name: UIDevice.current.name) },
          makeChannel: @escaping @MainActor (PairingDetails) -> SecureChannel = { SecureChannel(pairing: $0) },
+         resolveLocalMac: @escaping @MainActor (PairingDetails) async -> PairingDetails? = { await LocalPairingService.discover($0) },
+         loadAwayTicket: @escaping @MainActor (String) throws -> RemoteAccessTicket? = { fingerprint in
+             guard let data = SecretStore.read(RemoteAccessTicket.storageKey(fingerprint)) else { return nil }
+             let ticket = try JSONDecoder().decode(RemoteAccessTicket.self, from: data)
+             try ticket.validate()
+             return ticket
+         },
+         startAwayTunnel: @escaping @MainActor (RemoteConnection, RemoteAccessTicket) async throws -> Void = { try await $0.start($1) },
          containsSavedSecret: @escaping (String) -> Bool = { SecretStore.contains($0) },
          unlockSavedSecret: @escaping @MainActor (String) async throws -> Data? = { key in
              let context = LAContext()
@@ -193,17 +205,22 @@ final class ConnectionModel: ObservableObject {
         self.macStore = SavedMacStore(defaults: defaults)
         self.heartbeatInterval = heartbeatInterval
         self.heartbeatTimeout = heartbeatTimeout
+        self.backgroundConnectionGrace = backgroundConnectionGrace
+        self.terminalBackgroundConnectionGrace = terminalBackgroundConnectionGrace
+        self.recoveryTimeout = recoveryTimeout
+        self.authenticationTimeout = authenticationTimeout
         self.terminalCreationTimeout = terminalCreationTimeout
         self.terminalCloseTimeout = terminalCloseTimeout
         self.makeChannel = makeChannel
+        self.resolveLocalMac = resolveLocalMac
+        self.loadAwayTicket = loadAwayTicket
+        self.startAwayTunnel = startAwayTunnel
         self.deviceIdentity = deviceIdentity
         self.containsSavedSecret = containsSavedSecret
         self.unlockSavedSecret = unlockSavedSecret
-        useAwayAccess = defaults.bool(forKey: "use-away-access")
         let selectionID = macStore.selectedID
         let selected = macStore.macs.first { $0.id == selectionID }
         pairingText = selected?.link ?? defaults.string(forKey: "pairing-link") ?? ""
-        useAwayAccess = selected?.away ?? useAwayAccess
         name = selected?.name ?? "Your Mac"
         savedMacs = macStore.macs
         files.send = { [weak self] in self?.send($0) }
@@ -235,20 +252,22 @@ final class ConnectionModel: ObservableObject {
     func selectMac(_ id: String) {
         guard phase == .setup, let mac = savedMacs.first(where: { $0.id == id }) else { return }
         clearResume()
-        cancelLocalProbe()
-        passcode = ""; rememberPasscode = false; error = nil; offerAwayAccess = false
-        pairingText = mac.link; name = mac.name; useAwayAccess = mac.away
+        passcode = ""; rememberPasscode = false; error = nil
+        pairingText = mac.link; name = mac.name
         macStore.select(id); pairingRequestID = UUID()
-        checkLocalRoute()
     }
     func switchMac(_ id: String) {
         guard savedMacs.contains(where: { $0.id == id }), id != selectedMacID else { return }
         disconnect(); selectMac(id)
     }
     private var channel: SecureChannel?
+    private var connectionAttempt: ConnectionAttempt?
     private var heartbeat: Timer?
-    private var handshakeTimeout: DispatchWorkItem?
+    private var routeProbe: Task<Void, Never>?
+    private var backgroundDisconnectTask: Task<Void, Never>?
+    private var handshakeTimeout: Task<Void, Never>?
     private var pingSent: TimeInterval?
+    private var lastCompanionMessageAt: TimeInterval?
     private var connectionID = UUID()
 
     func receivePairingLink(_ url: URL) {
@@ -267,10 +286,9 @@ final class ConnectionModel: ObservableObject {
             macStore.save(try PairingDetails.parse(pairingText))
             savedMacs = macStore.macs
             if let selected = savedMacs.first(where: { $0.id == pairing.fingerprint }) {
-                name = selected.name; useAwayAccess = selected.away
+                name = selected.name
             }
-            rememberPasscode = false; offerAwayAccess = false
-            checkLocalRoute()
+            rememberPasscode = false
             error = nil
             pairingRequestID = UUID()
         } catch { self.error = error.localizedDescription }
@@ -284,8 +302,10 @@ final class ConnectionModel: ObservableObject {
     }
     func connect() {
         guard phase == .setup, isForeground else { return }
+        isReconnectPaused = false
+        resetRecoveryBudget()
+        if !isUnlockingSaved { startupTiming.begin(at: ProcessInfo.processInfo.systemUptime) }
         if passcode.isEmpty, canRetryConnection {
-            retryCount = 0
             startConnection()
             return
         }
@@ -296,78 +316,69 @@ final class ConnectionModel: ObservableObject {
             resumeConnection = ResumeConnection(pairingLink: pairing.link, passcode: passcode,
                                                 rememberPasscode: rememberPasscode, usedSavedPasscode: isUnlockingSaved)
             passcode = ""
-            retryCount = 0
             startConnection()
         } catch { self.error = error.localizedDescription }
     }
     private func startConnection() {
         guard let resume = resumeConnection, canRetryConnection else { return }
-        cancelLocalProbe(); offerAwayAccess = false
-        diagnostic.begin(route: useAwayAccess ? .away : .local)
+        let now = ProcessInfo.processInfo.systemUptime
+        startupTiming.beginAttempt(at: now)
+        if wantsDesktopOpen, workspaceSection == .desktop { startupTiming.requestDesktop(at: now) }
+        if networkAvailable == false {
+            error = nil; connectionStatus = "Waiting for a network connection…"; phase = .connecting
+            return
+        }
+        startRecoveryDeadline()
+        diagnostic.begin(route: .local)
         pendingTerminalRestore = resume.terminalID
         do {
-            let pairing = try PairingDetails.parse(resume.pairingLink)
-            if !useAwayAccess { beginChannel(pairing, passcode: resume.passcode); return }
-            guard let data = SecretStore.read(RemoteAccessTicket.storageKey(pairing.fingerprint)) else {
-                connectionFailed("Enable Away access on your Mac, then scan its updated QR code.", cause: .directRouteUnavailable)
-                return
-            }
-            let ticket = try JSONDecoder().decode(RemoteAccessTicket.self, from: data)
-            try ticket.validate()
-            phase = .connecting; error = nil; connectionStatus = "Establishing a direct connection…"
-            setAwake(true)
-            let remote = RemoteConnection(); self.remote = remote
-            remote.onLost = { [weak self] message in self?.transportFailed(message, cause: .interrupted) }
+            let saved = try PairingDetails.parse(resume.pairingLink)
+            let ticket = try? loadAwayTicket(saved.fingerprint)
+            let pairing = resume.localPairing ?? saved
+            error = nil
+            phase = .connecting
+            connectionStatus = "Connecting to your Mac…"
             let id = UUID(); connectionID = id
-            preparing = Task { [weak self] in
-                do {
-                    try await remote.start(ticket)
-                    guard let self, self.connectionID == id, !Task.isCancelled else { return }
-                    let local = try PairingDetails(host: "127.0.0.1", port: pairing.port, fingerprint: pairing.fingerprint)
-                    self.beginChannel(local, passcode: resume.passcode)
-                } catch {
-                    guard let self, self.connectionID == id else { return }
-                    switch error as? RemoteConnection.StartFailure {
-                    case .closing: self.transportFailed(error.localizedDescription, cause: .clientBusy)
-                    case .interrupted: self.transportFailed(error.localizedDescription, cause: .directRouteUnavailable)
-                    case .inUse: self.connectionFailed(error.localizedDescription, cause: .clientBusy)
-                    default: self.connectionFailed(error.localizedDescription, cause: .directRouteUnavailable)
+            let attempt = ConnectionAttempt(makeChannel: makeChannel) { [weak self] outcome in
+                guard let self, self.connectionID == id else { return }
+                switch outcome {
+                case let .success(ready):
+                    self.diagnostic.begin(route: ready.route)
+                    self.remote = ready.remote
+                    self.remote?.onLost = { [weak self] message in
+                        self?.channelFailed(message, cause: .interrupted)
                     }
+                    self.beginChannel(ready.pairing, passcode: resume.passcode, channel: ready.channel)
+                case let .failure(failure):
+                    self.connectionAttempt = nil
+                    self.diagnostic.begin(route: failure.route)
+                    self.channelFailed(failure.message, cause: failure.cause)
                 }
             }
+            connectionAttempt = attempt
+            attempt.start(pairing, ticket: ticket, discover: resolveLocalMac, startAway: startAwayTunnel)
         } catch { connectionFailed(error.localizedDescription, cause: .directRouteUnavailable) }
     }
-    private func beginChannel(_ pairing: PairingDetails, passcode: String) {
+    private func beginChannel(_ pairing: PairingDetails, passcode: String, channel: SecureChannel) {
             diagnostic.advance(.secureConnection)
             sessionPairingLink = pairing.link
-            connectionStatus = useAwayAccess ? "Direct connection established. Authenticating…" : "Connecting to your Mac…"
+            connectionStatus = isUsingAwayAccess ? "Direct connection established. Authenticating…" : "Connecting to your Mac…"
             let connectionLink = pairingText
             error = nil; phase = .connecting
-            let id = UUID(); connectionID = id
-            let channel = makeChannel(pairing)
+            let id = connectionID
             self.channel = channel
-            channel.onReady = { [weak self, weak channel] in
-                guard let self, self.connectionID == id else { return }
-                self.phase = .authenticating
-                self.diagnostic.advance(.authentication)
-                do {
-                    let device = try self.deviceIdentity(pairing.fingerprint)
-                    channel?.send(.authenticate(passcode: passcode, device: device))
-                } catch { self.connectionFailed(error.localizedDescription, cause: .unknown) }
+            handshakeTimeout = Task { [weak self, weak channel, authenticationTimeout] in
+                do { try await Task.sleep(for: authenticationTimeout) } catch { return }
+                guard let self, let channel, self.channel === channel, self.connectionID == id,
+                      self.phase == .authenticating else { return }
+                self.channelFailed("The Mac didn’t confirm your passcode. Check its connection and try again.", cause: .authenticationTimeout)
             }
-            let timeout = DispatchWorkItem { [weak self] in
-                guard let self, self.connectionID == id, self.phase != .connected else { return }
-                let message = self.phase == .connecting
-                    ? "Couldn’t reach your Mac. Turn on My Mac → Sharing on the Mac, allow Local Network access on this device, and check that both devices use the same Wi-Fi or private VPN."
-                    : "The Mac didn’t confirm your passcode. Check the Mac’s connection status and try again."
-                let cause: ConnectionFailureCause = self.phase == .authenticating ? .authenticationTimeout : .unreachable
-                self.transportFailed(message, cause: cause)
-            }
-            handshakeTimeout = timeout
-            DispatchQueue.main.asyncAfter(deadline: .now() + 18, execute: timeout)
-            channel.onMessage = { [weak self] message in
-                guard let self, self.connectionID == id else { return }
+            channel.onMessage = { [weak self, weak channel] message in
+                guard let self, let channel, self.channel === channel, self.connectionID == id else { return }
                 if self.phase == .connected {
+                    if case let .desktopImage(data) = message { self.portable.receive(data); return }
+                    self.cancelRouteProbe()
+                    self.lastCompanionMessageAt = ProcessInfo.processInfo.systemUptime
                     if self.controls.handle(message) {
                         if case .controls = message, let id = self.selectedMacID {
                             self.controls.restoreDisplay(from: self.preferences.load(id))
@@ -375,12 +386,19 @@ final class ConnectionModel: ObservableObject {
                         return
                     }
                     switch message {
+                    case let .awayTicket(ticket):
+                        do {
+                            try ticket.validate()
+                            try SecretStore.write(JSONEncoder().encode(ticket),
+                                                  key: RemoteAccessTicket.storageKey(pairing.fingerprint))
+                        } catch { self.error = "Couldn’t save outside-network access for this Mac." }
+                        return
                     case let .terminals(sessions):
                         self.receiveTerminalSessions(sessions)
                         return
                     case let .terminalOutput(id, bytes, reset):
                         #if DEBUG
-                        if self.useAwayAccess && !self.loggedTerminalOutput && !bytes.isEmpty {
+                        if self.isUsingAwayAccess && !self.loggedTerminalOutput && !bytes.isEmpty {
                             self.loggedTerminalOutput = true; print("TRUNKLINE_REMOTE terminal_output_received"); fflush(stdout)
                         }
                         #endif
@@ -396,19 +414,32 @@ final class ConnectionModel: ObservableObject {
                 case let .accepted(name, display, fileFeatures):
                     guard self.phase == .authenticating else { return }
                     self.handshakeTimeout?.cancel(); self.handshakeTimeout = nil
+                    self.connectionAttempt?.acceptCurrent(); self.connectionAttempt = nil
                     #if DEBUG
-                    if self.useAwayAccess { print("TRUNKLINE_REMOTE companion_authenticated"); fflush(stdout) }
+                    if self.isUsingAwayAccess { print("TRUNKLINE_REMOTE companion_authenticated"); fflush(stdout) }
                     self.loggedTerminalOutput = false
                     #endif
+                    self.portable.configure(fileFeatures)
                     self.files.configure(fileFeatures: fileFeatures)
                     self.resumeConnection?.authenticated = true
+                    self.resetRecoveryBudget()
+                    if !self.isUsingAwayAccess { self.resumeConnection?.localPairing = pairing }
                     self.name = name; self.desktopDisplay = display; self.phase = .connected
                     self.diagnostic.advance(.connected)
+                    self.startupTiming.authenticate(at: ProcessInfo.processInfo.systemUptime)
+                    #if DEBUG
+                    if let secure = self.startupTiming.secureMS, let auth = self.startupTiming.authenticationMS {
+                        print("TRUNKLINE_STARTUP route=\(self.isUsingAwayAccess ? "away" : "local") secure_ms=\(secure) authentication_ms=\(auth)")
+                        fflush(stdout)
+                    }
+                    #endif
                     defaults.set(connectionLink, forKey: "pairing-link")
                     if let paired = try? PairingDetails.parse(connectionLink) {
-                        self.files.configureClipboard(macID: paired.fingerprint, defaults: self.defaults)
+                        if !self.portable.enabled {
+                            self.files.configureClipboard(macID: paired.fingerprint, defaults: self.defaults)
+                        }
                         if !self.windowFocused { self.files.clipboard.pause() }
-                        self.macStore.save(paired, name: name, away: self.useAwayAccess)
+                        self.macStore.save(paired, name: name)
                         self.savedMacs = self.macStore.macs
                         self.defaults.set(paired.fingerprint, forKey: self.resumeStorageKey)
                     }
@@ -422,16 +453,8 @@ final class ConnectionModel: ObservableObject {
                     self.handledLaunchResume = true
                     self.passcode = ""
                     self.setAwake(true)
-                    let heartbeat = Timer(timeInterval: self.heartbeatInterval, repeats: true) { [weak self] timer in
-                        MainActor.assumeIsolated {
-                        guard let self, self.connectionID == id, self.phase == .connected else { timer.invalidate(); return }
-                        self.checkHeartbeat()
-                        }
-                    }
-                    self.heartbeat = heartbeat
-                    RunLoop.main.add(heartbeat, forMode: .common)
-                    self.checkHeartbeat()
-                    self.channel?.send(.listTerminals)
+                    self.startHeartbeat()
+                    if !self.portable.enabled { self.channel?.send(.listTerminals) }
                 case .pong:
                     if self.phase == .connected, let sent = self.pingSent {
                         let now = ProcessInfo.processInfo.systemUptime
@@ -439,28 +462,55 @@ final class ConnectionModel: ObservableObject {
                         if self.roundTripMS != elapsedMS { self.roundTripMS = elapsedMS }
                         self.roundTripTime = now
                         self.pingSent = nil
-                        self.retryCount = 0
                     }
                 case let .failure(message, cause):
-                    if cause == .hostBusy, self.resumeConnection?.authenticated == true {
-                        self.transportFailed(message, cause: .hostBusy)
+                    if cause == nil, self.phase == .connected, message == ConnectionFailureCause.sessionExpired.guidance {
+                        self.channelFailed(message, cause: .sessionExpired)
+                    } else if let cause, cause != .unknown {
+                        self.channelFailed(message, cause: cause)
                     } else {
-                        self.connectionFailed(message, cause: cause ?? .unknown)
+                        // Legacy hosts send explicit disconnects without a cause.
+                        self.connectionFailed(message, cause: .unknown)
                     }
                 default: break
                 }
             }
             channel.onClose = { [weak self, weak channel] reason in
-                guard let self, self.connectionID == id else { return }
-                let cause = channel?.failureCause ?? .interrupted
-                switch cause {
-                case .networkUnavailable, .addressNotFound, .notListening, .unreachable, .interrupted, .unknown:
-                    self.transportFailed(reason, cause: cause)
-                default:
-                    self.connectionFailed(reason, cause: cause)
-                }
+                guard let self, let channel, self.channel === channel, self.connectionID == id else { return }
+                let cause = channel.failureCause ?? .interrupted
+                self.channelFailed(reason, cause: cause)
             }
-            channel.start()
+            startupTiming.secure(at: ProcessInfo.processInfo.systemUptime)
+            phase = .authenticating
+            diagnostic.advance(.authentication)
+            do {
+                var device = try deviceIdentity(pairing.fingerprint)
+                device.receivesAwayTicket = true
+                device.connectionSession = resumeConnection?.sessionID
+                channel.send(.authenticate(passcode: passcode, device: device))
+                prepareDesktopDuringAuthentication(pairing)
+            } catch { connectionFailed(error.localizedDescription, cause: .unknown) }
+    }
+    private func channelFailed(_ message: String, cause: ConnectionFailureCause) {
+        switch cause {
+        case .networkUnavailable, .addressNotFound, .notListening, .unreachable, .authenticationTimeout, .directRouteUnavailable, .interrupted, .unknown:
+            if phase == .authenticating, let connectionAttempt {
+                handshakeTimeout?.cancel(); handshakeTimeout = nil
+                preparedDesktop?.close(); preparedDesktop = nil
+                remote?.onLost = nil; remote = nil
+                channel = nil
+                phase = .connecting; connectionStatus = "Trying another route to your Mac…"
+                connectionAttempt.rejectCurrent(message, cause: cause)
+                return
+            }
+            transportFailed(message, cause: cause)
+        case .hostBusy where resumeConnection?.authenticated == true || resumeConnection?.usedSavedPasscode == true:
+            transportFailed(message, cause: cause)
+        case .sessionExpired where resumeConnection?.authenticated == true:
+            transportFailed(message, cause: cause)
+        default:
+            connectionFailed(message, cause: cause)
+        }
     }
     func unlockSaved() async {
         guard canUnlockSaved, phase == .setup, isForeground, !isUnlockingSaved else { return }
@@ -469,6 +519,7 @@ final class ConnectionModel: ObservableObject {
         let expectedPairing = pairingText
         let expectedConnectionID = connectionID
         guard let key = savedCredentialKey else { return }
+        startupTiming.begin(at: ProcessInfo.processInfo.systemUptime)
         do {
             guard let data = try await unlockSavedSecret(key), pairingText == expectedPairing,
                   connectionID == expectedConnectionID, isForeground, !Task.isCancelled,
@@ -505,9 +556,33 @@ final class ConnectionModel: ObservableObject {
         stopConnection()
     }
     func requestDesktop() {
-        guard phase == .connected, let id = selectedMacID, desktopResumeMacID != id else { return }
+        guard phase == .connected, let id = selectedMacID else { return }
+        startupTiming.requestDesktop(at: ProcessInfo.processInfo.systemUptime)
+        guard desktopResumeMacID != id else { return }
         desktopResumeMacID = id
         defaults.set(id, forKey: resumeStorageKey + ".desktop")
+    }
+    private func prepareDesktopDuringAuthentication(_ pairing: PairingDetails) {
+        guard wantsDesktopOpen, workspaceSection == .desktop else { return }
+        let desktop = DesktopSession()
+        if desktop.prepareWhileAuthenticating(pairing) { preparedDesktop = desktop }
+    }
+    func firstDesktopFrameHandler() -> () -> Void {
+        let id = connectionID
+        return { [weak self] in
+            guard let self, self.connectionID == id else { return }
+            self.recordFirstDesktopFrame()
+        }
+    }
+    private func recordFirstDesktopFrame() {
+        guard phase == .connected, wantsDesktopOpen, startupTiming.firstFrameMS == nil else { return }
+        startupTiming.showFirstFrame(at: ProcessInfo.processInfo.systemUptime)
+        #if DEBUG
+        if let elapsed = startupTiming.firstFrameMS {
+            print("TRUNKLINE_STARTUP desktop_first_frame_ms=\(elapsed)")
+            fflush(stdout)
+        }
+        #endif
     }
     func cancelDesktop() {
         guard desktopResumeMacID != nil else { return }
@@ -519,15 +594,18 @@ final class ConnectionModel: ObservableObject {
         resumeConnection = nil
         cancelDesktop()
         pendingTerminalRestore = nil
-        retryCount = 0
+        isReconnectPaused = false
+        resetRecoveryBudget()
         handledLaunchResume = true
         defaults.removeObject(forKey: self.resumeStorageKey)
     }
     private func stopConnection() {
-        cancelLocalProbe()
+        if phase == .connected && hasLoadedTerminals { resumeConnection?.terminalID = selectedTerminalID }
         connectionID = UUID()
+        preparedDesktop?.close(); preparedDesktop = nil
+        connectionAttempt?.cancel(); connectionAttempt = nil
+        backgroundDisconnectTask?.cancel(); backgroundDisconnectTask = nil
         retryTask?.cancel(); retryTask = nil
-        preparing?.cancel(); preparing = nil
         remote?.stop(); remote = nil
         channel?.onClose = nil; channel?.close(); channel = nil
         resetSession()
@@ -537,19 +615,62 @@ final class ConnectionModel: ObservableObject {
         error = message
         diagnostic.fail(cause)
     }
+    private func startRecoveryDeadline() {
+        guard recoveryDeadlineTask == nil else { return }
+        recoveryDeadlineTask = Task { [weak self, recoveryTimeout, authenticationTimeout] in
+            do { try await Task.sleep(for: recoveryTimeout) } catch { return }
+            if self?.phase == .authenticating {
+                do { try await Task.sleep(for: authenticationTimeout) } catch { return }
+            }
+            guard let self else { return }
+            self.recoveryDeadlineTask = nil
+            guard self.isForeground, self.canRetryConnection, self.networkAvailable != false,
+                  self.phase == .connecting || self.phase == .authenticating else { return }
+            self.pauseReconnect()
+        }
+    }
+    private func resetRecoveryBudget() {
+        recoveryDeadlineTask?.cancel(); recoveryDeadlineTask = nil
+        retryCount = 0
+        lastRecoveryFailure = nil
+    }
+    private func pauseReconnect() {
+        let failure = lastRecoveryFailure
+        stopConnection()
+        resetRecoveryBudget()
+        isReconnectPaused = true
+        if let failure {
+            diagnostic = failure.diagnostic
+            error = failure.message
+        } else {
+            diagnostic.fail(.unreachable)
+            error = "Couldn’t reach your Mac. Check that it’s awake and sharing."
+        }
+    }
     private func transportFailed(_ message: String, cause: ConnectionFailureCause) {
-        if phase == .connected && hasLoadedTerminals { resumeConnection?.terminalID = selectedTerminalID }
+        let failedSetup = phase == .connecting
         stopConnection()
         diagnostic.fail(cause)
         guard isForeground, canRetryConnection else {
             error = message
-            checkLocalRoute()
             return
         }
+        lastRecoveryFailure = (message, diagnostic)
+        guard networkAvailable != false else { startConnection(); return }
+        startRecoveryDeadline()
+        guard retryCount < retryDelays.count else { pauseReconnect(); return }
         let delay = retryDelays[retryCount]
-        retryCount = min(retryCount + 1, retryDelays.count - 1)
+        retryCount += 1
         error = nil
-        connectionStatus = cause == .hostBusy ? "Waiting for your Mac to become available…" : "Connection interrupted. Retrying…"
+        switch cause {
+        case .hostBusy: connectionStatus = "Your Mac is still in use. Waiting to reconnect…"
+        case .sessionExpired: connectionStatus = "Renewing your Mac connection…"
+        case .directRouteUnavailable: connectionStatus = "Away access couldn’t find a direct route. Retrying…"
+        default:
+            connectionStatus = failedSetup
+                ? "Couldn’t reach your Mac yet. Retrying…"
+                : "Connection interrupted. Retrying…"
+        }
         phase = .connecting
         let id = connectionID
         retryTask = Task { [weak self] in
@@ -559,24 +680,48 @@ final class ConnectionModel: ObservableObject {
             self.startConnection()
         }
     }
-    func applicationDidEnterBackground() {
+    private var hasOpenTerminal: Bool { workspaceSection == .terminal && selectedTerminalID != nil }
+
+    func applicationDidEnterBackground(keepConnectionBriefly: Bool = true) {
         isForeground = false
-        if phase == .connected && hasLoadedTerminals { resumeConnection?.terminalID = selectedTerminalID }
-        // Release the host's single-device slot and stop streaming. This is a
-        // suspension, not the user's explicit Disconnect action.
-        stopConnection()
+        cancelRouteProbe()
+        resetRecoveryBudget()
         passcode = ""
+        if phase == .connected && hasLoadedTerminals { resumeConnection?.terminalID = selectedTerminalID }
+        guard keepConnectionBriefly, phase == .connected else { stopConnection(); return }
+        files.clipboard.pause()
+        setAwake(false)
+        heartbeat?.invalidate(); heartbeat = nil
+        pingSent = nil
+        guard backgroundDisconnectTask == nil else { return }
+        let grace = hasOpenTerminal ? terminalBackgroundConnectionGrace : backgroundConnectionGrace
+        backgroundDisconnectTask = Task { [weak self] in
+            do { try await Task.sleep(for: grace) } catch { return }
+            guard let self, !self.isForeground else { return }
+            self.backgroundDisconnectTask = nil
+            self.stopConnection()
+        }
     }
     func applicationDidBecomeActive() async {
         guard !Task.isCancelled else { return }
+        backgroundDisconnectTask?.cancel(); backgroundDisconnectTask = nil
         let wasBackgrounded = !isForeground
         isForeground = true
-        if phase == .connected { if windowFocused { files.clipboard.activate() }; return }
+        if lastNetworkPath != nil { updateNetworkPath(pathMonitor.currentPath) }
+        guard !isReconnectPaused else { return }
+        if phase == .connected {
+            if wasBackgrounded && !canRetryConnection { stopConnection() }
+            else {
+                setAwake(true)
+                startHeartbeat()
+                if windowFocused { files.clipboard.activate() }
+                return
+            }
+        }
         guard phase == .setup else { return }
         if resumeConnection != nil {
             if canRetryConnection {
                 if wasBackgrounded {
-                    retryCount = 0
                     startConnection()
                 }
             } else { clearResume() }
@@ -585,57 +730,67 @@ final class ConnectionModel: ObservableObject {
             handledLaunchResume = true
             if shouldUnlock { await unlockSaved() }
         }
-        if phase == .setup { checkLocalRoute() }
     }
-    private var localProbe: SecureChannel?
-    private var localProbeDeadline: DispatchWorkItem?
-    private var routeGeneration = UUID()
-    private var networkAvailable = false
+    private var lastNetworkPath: NWPath?
+    private var networkAvailable: Bool?
     private var routeMonitoringStarted = false
     private let pathMonitor = NWPathMonitor()
     func startRouteMonitoring() {
         guard !routeMonitoringStarted else { return }
         routeMonitoringStarted = true
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor [weak self] in self?.networkChanged(available: path.status == .satisfied) }
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.updateNetworkPath(self.pathMonitor.currentPath)
+            }
         }
         pathMonitor.start(queue: DispatchQueue(label: "com.trunkline.route"))
     }
-    func networkChanged(available: Bool) {
-        let recovered = available && !networkAvailable
+    private func updateNetworkPath(_ path: NWPath) {
+        let changed = lastNetworkPath.map { previous in
+            let interfaces: [NWInterface.InterfaceType] = [.wifi, .cellular, .wiredEthernet, .other, .loopback]
+            return interfaces.contains { previous.usesInterfaceType($0) != path.usesInterfaceType($0) }
+                || Set(previous.gateways) != Set(path.gateways)
+                || previous.localEndpoint != path.localEndpoint
+        } ?? false
+        lastNetworkPath = path
+        networkChanged(available: path.status != .unsatisfied, pathChanged: changed)
+    }
+    func networkChanged(available: Bool, pathChanged: Bool = true) {
+        let wasAvailable = networkAvailable
         networkAvailable = available
-        offerAwayAccess = false
-        if recovered, isForeground, retryTask != nil {
-            retryTask?.cancel()
-            retryTask = nil
-            retryCount = 0
-            startConnection()
-        } else { checkLocalRoute() }
+        let routeChanged = available ? wasAvailable == false || (wasAvailable == true && pathChanged) : wasAvailable != false
+        guard routeChanged else { return }
+        resumeConnection?.localPairing = nil
+        guard phase != .setup, canRetryConnection else { return }
+        if !isForeground && phase == .connected && hasOpenTerminal { return }
+        if available && phase == .connected {
+            if isForeground { probeActiveRoute() }
+            return
+        }
+        if isForeground { restartConnection() }
+        else { stopConnection() }
     }
-    func checkLocalRoute() {
-        cancelLocalProbe()
-        guard isForeground, networkAvailable, phase == .setup, !useAwayAccess, hasAwayAccess,
-              let pairing = try? PairingDetails.parse(pairingText) else { return }
-        let generation = routeGeneration
-        let probe = makeChannel(pairing); localProbe = probe
-        probe.onReady = { [weak self] in self?.finishLocalProbe(generation, reachable: true) }
-        probe.onClose = { [weak self] _ in self?.finishLocalProbe(generation, reachable: false) }
-        let deadline = DispatchWorkItem { [weak self] in self?.finishLocalProbe(generation, reachable: false) }
-        localProbeDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: deadline)
-        probe.start()
+    private func restartConnection() {
+        stopConnection()
+        retryCount = 0
+        startConnection()
     }
-    private func finishLocalProbe(_ generation: UUID, reachable: Bool) {
-        guard generation == routeGeneration else { return }
-        cancelLocalProbe()
-        offerAwayAccess = !reachable && phase == .setup && !useAwayAccess && hasAwayAccess
+    private func probeActiveRoute() {
+        guard routeProbe == nil else { return }
+        let id = connectionID
+        routeProbe = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard let self, self.connectionID == id, self.phase == .connected else { return }
+            self.restartConnection()
+        }
+        if pingSent == nil { pingSent = ProcessInfo.processInfo.systemUptime }
+        channel?.send(.ping)
     }
-    private func cancelLocalProbe() {
-        routeGeneration = UUID()
-        localProbeDeadline?.cancel(); localProbeDeadline = nil
-        localProbe?.onClose = nil; localProbe?.close(); localProbe = nil
+    private func cancelRouteProbe() {
+        routeProbe?.cancel()
+        routeProbe = nil
     }
-    func chooseAwayAccess() { useAwayAccess = true; error = nil }
     func refreshSavedMacs() {
         // UserDefaults can notify synchronously inside SavedMacStore.save().
         // Wait for its exclusive mutation and all related writes to finish.
@@ -687,11 +842,26 @@ final class ConnectionModel: ObservableObject {
         }
     }
     func send(_ message: WireMessage) { if phase == .connected { channel?.send(message) } }
+    private func startHeartbeat() {
+        guard heartbeat == nil else { return }
+        let id = connectionID
+        let heartbeat = Timer(timeInterval: heartbeatInterval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, self.connectionID == id, self.phase == .connected else { timer.invalidate(); return }
+                self.checkHeartbeat()
+            }
+        }
+        self.heartbeat = heartbeat
+        RunLoop.main.add(heartbeat, forMode: .common)
+        if pingSent == nil { checkHeartbeat() }
+    }
     private func checkHeartbeat() {
         guard phase == .connected else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if let sent = pingSent {
-            guard now - sent >= heartbeatTimeout else { return }
+            // Authenticated application traffic proves the connection is live even if its pong is late.
+            let lastActivity = max(sent, lastCompanionMessageAt ?? sent)
+            guard now - lastActivity >= heartbeatTimeout else { return }
             transportFailed("Connection lost. Check your Mac and network, then reconnect.", cause: .interrupted)
         } else {
             pingSent = now
@@ -699,6 +869,8 @@ final class ConnectionModel: ObservableObject {
         }
     }
     private func resetSession() {
+        portable.configure(nil)
+        cancelRouteProbe()
         controls.reset()
         finishTerminalCreation()
         clearTerminalCloses()
@@ -709,6 +881,7 @@ final class ConnectionModel: ObservableObject {
         phase = .setup; heartbeat?.invalidate(); heartbeat = nil
         handshakeTimeout?.cancel(); handshakeTimeout = nil
         roundTripMS = nil; roundTripTime = nil; pingSent = nil
+        lastCompanionMessageAt = nil
         setAwake(false)
     }
 }

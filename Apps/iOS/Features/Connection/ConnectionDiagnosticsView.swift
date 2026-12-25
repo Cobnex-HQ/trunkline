@@ -4,10 +4,20 @@ import TrunklineCore
 struct ConnectionDiagnosticsView: View {
     let diagnostic: ConnectionDiagnostic
     let snapshot: MacControlSnapshot?
+    var timing: ConnectionStartupTiming? = nil
     var refresh: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     private var report: String {
-        diagnostic.report + "\nHost input permission: \(status(snapshot?.inputAccess))\nHost screen recording: \(status(snapshot?.screenCaptureAccess))\nHost window controls: \(status(snapshot?.accessibility))"
+        let timingReport = timings.map { "\($0.label): \($0.value) ms" }.joined(separator: "\n")
+        return diagnostic.report + (timingReport.isEmpty ? "" : "\n" + timingReport)
+            + "\nHost input permission: \(status(snapshot?.inputAccess))\nHost screen recording: \(status(snapshot?.screenCaptureAccess))\nHost window controls: \(status(snapshot?.accessibility))"
+    }
+    private var timings: [(label: String, value: Int)] {
+        [("Time to secure connection", timing?.secureMS),
+         ("Authentication", timing?.authenticationMS),
+         ("Time to first video frame", timing?.firstFrameMS)].compactMap { label, value in
+            value.map { (label, $0) }
+        }
     }
     var body: some View {
         NavigationStack {
@@ -18,6 +28,13 @@ struct ConnectionDiagnosticsView: View {
                     if let failure = diagnostic.failure {
                         Label(failure.title, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                         Text(diagnostic.explanation).textSelection(.enabled)
+                    }
+                }
+                if !timings.isEmpty {
+                    Section("Startup timing") {
+                        ForEach(timings, id: \.label) { entry in
+                            LabeledContent(entry.label, value: "\(entry.value) ms")
+                        }
                     }
                 }
                 Section {

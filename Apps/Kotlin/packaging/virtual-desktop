@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+case "${1:-1920x1080}" in
+    1920x1080|2266x1488|2560x1600|1366x768|1280x720) size=${1:-1920x1080} ;;
+    *) echo "Choose 1280x720, 1366x768, 1920x1080, 2266x1488 or 2560x1600." >&2; exit 2 ;;
+esac
+for tool in Xephyr xauth mcookie xdpyinfo xfwm4 dbus-run-session; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Install xserver-xephyr, xauth, x11-utils, dbus and xfwm4." >&2; exit 1; }
+done
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+auth=$(mktemp)
+trap 'if [ -n "$server" ]; then kill "$server" 2>/dev/null || true; fi; unlink "$auth"' EXIT
+server=
+display=
+for n in $(seq 90 119); do
+    if [ ! -e "/tmp/.X$n-lock" ] && [ ! -e "/tmp/.X11-unix/X$n" ]; then display=:$n; break; fi
+done
+[ -n "$display" ] || exit 1
+xauth -f "$auth" add "$display" . "$(mcookie)"
+Xephyr "$display" -auth "$auth" -nolisten tcp -screen "$size" -title "Trunkline virtual desktop" &
+server=$!
+export XAUTHORITY="$auth" DISPLAY="$display" XDG_SESSION_TYPE=x11
+unset WAYLAND_DISPLAY
+for n in $(seq 1 60); do
+    kill -0 "$server"
+    if xdpyinfo >/dev/null 2>&1; then
+        exec_path="$base/Trunkline"
+        dbus-run-session -- sh -c 'xfwm4 --compositor=off & if command -v xfce4-panel >/dev/null; then xfce4-panel & fi; exec "$1"' sh "$exec_path"
+        exit $?
+    fi
+    sleep 0.1
+done
+echo "Virtual display failed to start." >&2
+exit 1

@@ -18,6 +18,17 @@ final class PairingSetupTests: XCTestCase {
         XCTAssertNotEqual(DesktopTrustKey.current(a), DesktopTrustKey.current(other))
         XCTAssertNotEqual(DesktopTrustKey.legacy(a), DesktopTrustKey.legacy(b))
     }
+    func testLocalDiscoveryRetainsTheSavedCertificatePinAndPort() throws {
+        let pairing = try PairingDetails(host: "192.168.1.103", port: 47995, fingerprint: String(repeating: "a", count: 64))
+        let advertisement = LocalPairingService.advertisement(fingerprint: pairing.fingerprint, hostname: "my-mac.local")
+        let name = try XCTUnwrap(advertisement.name)
+        let candidate = try XCTUnwrap(LocalPairingService.candidate(for: pairing, name: name, hostname: "my-mac.local."))
+        XCTAssertEqual(candidate.host, "my-mac.local")
+        XCTAssertEqual(candidate.port, pairing.port)
+        XCTAssertEqual(candidate.fingerprint, pairing.fingerprint)
+        XCTAssertNil(LocalPairingService.candidate(for: pairing, name: "another-mac", hostname: "my-mac.local"))
+        XCTAssertNil(LocalPairingService.candidate(for: pairing, name: name, hostname: "my-mac.example"))
+    }
     // Invalid QR codes must leave scanning active; duplicate camera frames must not navigate twice.
     func testScannerAcceptsOneValidPairingAndIgnoresOtherQRs() throws {
         var scan = PairingScan()

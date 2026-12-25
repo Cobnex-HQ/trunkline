@@ -4,13 +4,25 @@
 NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT BOOL TrunklineDesktopStreamAvailable(void);
 FOUNDATION_EXPORT NSDictionary<NSString *, NSNumber *> * _Nullable TrunklineDesktopNetworkSample(void);
+typedef NS_ENUM(NSInteger, TrunklineDesktopDiscoveryFailure) {
+    TrunklineDesktopDiscoveryFailureNone,
+    TrunklineDesktopDiscoveryFailureRetryable,
+    TrunklineDesktopDiscoveryFailurePairingRejected,
+    TrunklineDesktopDiscoveryFailureOther,
+};
+@protocol TrunklineDesktopLaunchFailureHandling <NSObject>
+- (void)desktopLaunchFailed:(NSString *)message pairingRejected:(BOOL)pairingRejected;
+@end
 @interface TrunklineStream : NSObject
 @property(nonatomic, readonly, copy) NSString *pairingToken;
 @property(nonatomic, copy, nullable) void (^pairingCode)(NSString *);
 @property(nonatomic, copy, nullable) void (^paired)(NSData *);
 @property(nonatomic, copy, nullable) void (^failed)(NSString *);
+@property(nonatomic, copy, nullable) void (^launchFailure)(NSString *, BOOL pairingRejected);
+@property(nonatomic, copy, nullable) void (^firstFrame)(void);
+@property(nonatomic, copy, nullable) void (^retryableFailure)(NSString *, BOOL videoStalled);
 - (void)loadHost:(NSString *)address certificate:(nullable NSData *)certificate
-     completion:(void (^)(NSArray<NSDictionary<NSString *, NSString *> *> * _Nullable apps, NSString * _Nullable error, BOOL retryable))completion NS_SWIFT_DISABLE_ASYNC;
+     completion:(void (^)(NSArray<NSDictionary<NSString *, NSString *> *> * _Nullable apps, NSString * _Nullable error, TrunklineDesktopDiscoveryFailure failure))completion NS_SWIFT_DISABLE_ASYNC;
 - (void)pair;
 - (nullable StreamConfiguration *)configurationForApp:(NSString *)appID title:(NSString *)title
     width:(int)width height:(int)height fps:(int)fps bitrate:(int)bitrate directTouch:(BOOL)directTouch framePacing:(BOOL)framePacing stats:(BOOL)stats;

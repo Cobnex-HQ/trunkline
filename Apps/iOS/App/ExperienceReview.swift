@@ -65,6 +65,13 @@ struct ExperienceReview: View {
             ], activeID: "1", preferredID: "1")
             _ = model.controls.handle(.controls(state))
         }
+        if ProcessInfo.processInfo.environment["TRUNKLINE_REVIEW_TABLET_DISPLAY"] == "1", var state = model.controls.snapshot {
+            state.supportsTabletDesktop = true
+            state.desktopDisplays = DesktopDisplaySelection(displays: [
+                DesktopCaptureDisplay(id: "1", name: "Built-in display", width: 3024, height: 1964)
+            ], preferredID: "1")
+            _ = model.controls.handle(.controls(state))
+        }
         let pagedWindows = ProcessInfo.processInfo.environment["TRUNKLINE_REVIEW_WINDOW_PAGES"] == "1"
         let pageCursor = UUID()
         let previewWindows = (1...5).map { MacWindow(id: UUID(), title: "Project notes · \($0)", minimized: false, canMoveToDisplay: true) }
@@ -75,9 +82,23 @@ struct ExperienceReview: View {
         }
         let delayedRefresh = ProcessInfo.processInfo.environment["TRUNKLINE_REVIEW_DELAY_REFRESH"] == "1"
         model.controls.send = { [weak controls = model.controls] message in
+            if case let .control(request) = message, case let .tabletDesktop(size) = request.action,
+               var snapshot = controls?.snapshot, let physical = snapshot.desktopDisplays?.displays.first {
+                snapshot.tabletDisplayID = "75"
+                snapshot.desktopDisplays = DesktopDisplaySelection(displays: [
+                    physical, DesktopCaptureDisplay(id: "75", name: "Trunkline iPad", width: size.width, height: size.height)
+                ], preferredID: "75")
+                _ = controls?.handle(.controls(snapshot))
+                _ = controls?.handle(.controlResult(MacControlResult(id: request.id)))
+            }
             if case let .control(request) = message, case let .desktopDisplay(id) = request.action,
                var snapshot = controls?.snapshot, let displays = snapshot.desktopDisplays?.displays {
-                snapshot.desktopDisplays = DesktopDisplaySelection(displays: displays, activeID: id, preferredID: id)
+                if snapshot.supportsTabletDesktop == true {
+                    snapshot.tabletDisplayID = nil
+                    snapshot.desktopDisplays = DesktopDisplaySelection(displays: displays.filter { $0.id == id }, preferredID: id)
+                } else {
+                    snapshot.desktopDisplays = DesktopDisplaySelection(displays: displays, activeID: id, preferredID: id)
+                }
                 _ = controls?.handle(.controls(snapshot))
                 _ = controls?.handle(.controlResult(MacControlResult(id: request.id)))
             }

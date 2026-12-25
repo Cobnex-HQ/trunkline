@@ -2,6 +2,13 @@ import XCTest
 @testable import TrunklineCore
 
 final class CompanionTransportTests: XCTestCase {
+    func testNativeAndroidStreamRequiresExplicitHostNegotiation() throws {
+        let request = try JSONDecoder().decode(WireMessage.self, from: Data(#"{"openPortableStream":{"profile":"balanced","tablet":true,"audio":false}}"#.utf8))
+        XCTAssertEqual(request, .openPortableStream(profile: .balanced, tablet: true, audio: false))
+        XCTAssertFalse(CompanionTransportPolicy.allows(.pointer(x: 1,y: 0,phase: .down)))
+        XCTAssertTrue(CompanionTransportPolicy.allows(.pointer(x: 1,y: 0,phase: .down), portable: true))
+        XCTAssertFalse(CompanionTransportPolicy.allows(.key(code: 999, modifiers: 0), portable: true))
+    }
     // Allowing legacy media or desktop input would reintroduce the custom streaming path.
     func testCompanionRejectsLegacyDesktopTraffic() {
         let messages: [WireMessage] = [

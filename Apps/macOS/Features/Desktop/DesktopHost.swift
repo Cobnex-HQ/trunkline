@@ -32,7 +32,7 @@ struct DesktopClient: Decodable, Identifiable, Equatable {
 
 @MainActor
 final class DesktopHost: ObservableObject {
-    @Published private(set) var desktopEnabled = UserDefaults.standard.bool(forKey: "sunshine-enabled")
+    @Published private(set) var desktopEnabled: Bool
     @Published private(set) var running = false
     @Published private(set) var starting = false
     @Published private(set) var status = "Desktop is off"
@@ -42,6 +42,11 @@ final class DesktopHost: ObservableObject {
     @Published private(set) var displaySelection: DesktopDisplaySelection?
     private var displaySelectionUnsupported = false
     private var selectingDisplay = false
+    private var tabletDisplay: TLTabletDisplay?
+    var tabletDisplayID: String? { tabletDisplay.map { String($0.displayID) } }
+    var supportsTabletDesktop: Bool {
+        running && displaySelection?.isAvailable == true && TLTabletDisplay.isSupported()
+    }
     private var displaySelectionRevision = UUID()
     private struct HTTPStatusError: LocalizedError {
         let code: Int
@@ -54,18 +59,27 @@ final class DesktopHost: ObservableObject {
     private var password = ""
     private var session: URLSession?
     private var refreshing = false
+    private let defaults: UserDefaults
+    private let finishProcesses: @MainActor ([Process]) async -> Void
     private let username = "elephant"
     private(set) var directory: URL?
 
-    init(session: URLSession? = nil) { self.session = session }
+    init(session: URLSession? = nil, defaults: UserDefaults = .standard,
+         finishProcesses: @escaping @MainActor ([Process]) async -> Void = { await ProcessShutdown.finish($0) }) {
+        self.session = session
+        self.defaults = defaults
+        self.finishProcesses = finishProcesses
+        self.desktopEnabled = defaults.object(forKey: "sunshine-enabled") as? Bool ?? true
+    }
 
     func setEnabled(_ value: Bool) {
-        desktopEnabled = value; UserDefaults.standard.set(value, forKey: "sunshine-enabled")
+        desktopEnabled = value; defaults.set(value, forKey: "sunshine-enabled")
         if !value { stop() }
     }
-    func prepareCredentials() throws {
+    private func prepareCredentials(allowInteraction: Bool) throws {
         guard password.isEmpty else { return }
-            if let saved = try SecretStore.readHostSecret("sunshine-management-password"), let value = String(data: saved, encoding: .utf8) { password = value }
+            if let saved = try SecretStore.readHostSecret("sunshine-management-password", allowInteraction: allowInteraction),
+               let value = String(data: saved, encoding: .utf8) { password = value }
             else {
                 var random = [UInt8](repeating: 0, count: 32)
                 guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else { throw MacPhoneError.cryptoFailure }
@@ -83,8 +97,8 @@ final class DesktopHost: ObservableObject {
         guard retiring.isEmpty else { throw CocoaError(.fileWriteUnknown) }
         try DesktopPairingReset.applyIfRequired(in: storageRoot)
     }
-    func start() async {
-        guard process == nil, !starting else { return }
+    func start(allowCredentialInteraction: Bool = false) async {
+        guard desktopEnabled, process == nil, !starting else { return }
         starting = true; error = nil; status = "Preparing desktop…"
         let token = UUID(); generation = token
         displaySelection = nil; displaySelectionUnsupported = false; selectingDisplay = false; displaySelectionRevision = UUID()
@@ -109,7 +123,7 @@ final class DesktopHost: ObservableObject {
             let config = try DesktopHostConfiguration(root: root)
             try write(Data(config.contents.utf8), to: root.appendingPathComponent("sunshine.conf"))
             try write(config.applications, to: root.appendingPathComponent("apps.json"))
-            try prepareCredentials()
+            try prepareCredentials(allowInteraction: allowCredentialInteraction)
             try write(DesktopHostConfiguration.credentials(username: username, password: password, salt: String(UUID().uuidString.prefix(16))), to: root.appendingPathComponent("management.json"))
             let supervisor = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/TrunklineDesktopSupervisor")
             guard FileManager.default.isExecutableFile(atPath: supervisor.path) else { throw CocoaError(.fileNoSuchFile) }
@@ -126,6 +140,7 @@ final class DesktopHost: ObservableObject {
                 Task { @MainActor in
                     guard let self, self.generation == token else { return }
                     self.process = nil; self.running = false; self.starting = false
+                    self.tabletDisplay = nil
                     self.displaySelection = nil; self.displaySelectionRevision = UUID()
                     self.status = "Desktop stopped (\(child.terminationStatus)). Check Screen Recording and input permissions, then start again."
                     self.monitor?.cancel(); self.monitor = nil
@@ -226,6 +241,7 @@ final class DesktopHost: ObservableObject {
             let state = nativeDisplayNames(try JSONDecoder().decode(DesktopDisplaySelection.self, from: data))
             guard revision == displaySelectionRevision, !Task.isCancelled else { return }
             let latestSelection = state.isAvailable ? state : nil
+            if let latestSelection { retireTabletIfSwitched(latestSelection) }
             if displaySelection != latestSelection { displaySelection = latestSelection }
             displaySelectionUnsupported = !state.supported
         } catch {
@@ -234,14 +250,65 @@ final class DesktopHost: ObservableObject {
             if let error = error as? HTTPStatusError, error.code == 404 { displaySelectionUnsupported = true }
         }
     }
+    private func retireTabletIfSwitched(_ state: DesktopDisplaySelection) {
+        guard let current = tabletDisplayID, let next = state.preferredID,
+              next != current, !state.switching, state.error == nil,
+              state.activeID == nil || state.activeID == next,
+              state.displays.contains(where: { $0.id == next }) else { return }
+        tabletDisplay = nil
+    }
+
+    // Only prepare a new workspace while idle. Starting a stream negotiates its
+    // aspect ratio, so changing it underneath an active encoder would stretch input.
+    func createTabletDesktop(_ size: TabletDesktop) async throws {
+        try MacControlAction.tabletDesktop(size).validate()
+        try Task.checkCancellation()
+        guard supportsTabletDesktop, !selectingDisplay, displaySelection?.activeID == nil else {
+            throw MacControlError.unavailable
+        }
+        let revision = UUID()
+        displaySelectionRevision = revision
+        selectingDisplay = true
+        defer { if displaySelectionRevision == revision { selectingDisplay = false } }
+        if let id = tabletDisplayID, let display = displaySelection?.displays.first(where: { $0.id == id }),
+           size.matches(display) {
+            try await commitDisplay(id, revision: revision)
+            return
+        }
+        guard let candidate = TLTabletDisplay(width: UInt32(size.width), height: UInt32(size.height)) else {
+            throw MacControlError.unavailable
+        }
+        let id = String(candidate.displayID)
+        // Keep the previous display alive until the new choice is acknowledged.
+        for _ in 0..<24 {
+            try await Task.sleep(for: .milliseconds(125))
+            guard revision == displaySelectionRevision else { throw CancellationError() }
+            let data = try await request("/api/trunkline/displays")
+            let state = try JSONDecoder().decode(DesktopDisplaySelection.self, from: data)
+            guard state.isAvailable, state.activeID == nil else { throw MacControlError.unavailable }
+            guard let display = state.displays.first(where: { $0.id == id }), size.matches(display) else { continue }
+            try await commitDisplay(id, revision: revision)
+            tabletDisplay = candidate
+            return
+        }
+        throw MacControlError.missingDisplay
+    }
+
     func selectDisplay(_ id: String) async throws {
         try MacControlAction.desktopDisplay(id).validate()
-        guard running, let state = displaySelection, state.isAvailable else { throw MacControlError.unavailable }
+        guard running, !selectingDisplay, let state = displaySelection, state.isAvailable else { throw MacControlError.unavailable }
         guard state.displays.contains(where: { $0.id == id }) else { throw MacControlError.missingDisplay }
         // A read already in flight must not replace this newer selection acknowledgement.
         let revision = UUID(); displaySelectionRevision = revision
         selectingDisplay = true
         defer { if displaySelectionRevision == revision { selectingDisplay = false } }
+        try await commitDisplay(id, revision: revision)
+        if let state = displaySelection { retireTabletIfSwitched(state) }
+    }
+
+    private func commitDisplay(_ id: String, revision: UUID) async throws {
+        try Task.checkCancellation()
+        guard displaySelectionRevision == revision else { throw CancellationError() }
         let token = try await csrf()
         try Task.checkCancellation()
         guard displaySelectionRevision == revision else { throw CancellationError() }
@@ -308,12 +375,16 @@ final class DesktopHost: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
     func restart() async {
-        await shutdown()
+        stop()
+        let token = generation
+        await waitForRetiring()
+        guard generation == token, !Task.isCancelled else { return }
         setEnabled(true)
-        await start()
+        await start(allowCredentialInteraction: true)
     }
     func stop() {
         generation = UUID(); monitor?.cancel(); monitor = nil
+        tabletDisplay = nil
         qualityState = nil; qualityUnsupported = false
         displaySelection = nil; displaySelectionUnsupported = false; selectingDisplay = false; displaySelectionRevision = UUID()
         session?.invalidateAndCancel(); session = nil
@@ -325,7 +396,7 @@ final class DesktopHost: ObservableObject {
         process = nil; running = false; starting = false; pending = []; clients = []; status = "Desktop is off"
     }
     private func waitForRetiring() async {
-        await ProcessShutdown.finish(retiring)
+        await finishProcesses(retiring)
         retiring.removeAll(where: { !$0.isRunning })
     }
     func shutdown() async { stop(); await waitForRetiring() }

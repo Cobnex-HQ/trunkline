@@ -51,8 +51,9 @@ enum TerminalShortcut: CaseIterable {
 @MainActor final class TerminalShortcutInput {
     weak var terminal: SessionTerminalView?
     func send(_ key: TerminalShortcut) {
-        guard let terminal else { return }
-        terminal.send(key.bytes(applicationCursor: terminal.getTerminal().applicationCursor))
+        guard let terminal, terminal.acceptsInput else { return }
+        if key == .enter { terminal.pressTerminalReturn() }
+        else { terminal.send(key.bytes(applicationCursor: terminal.getTerminal().applicationCursor)) }
     }
 }
 
@@ -198,17 +199,11 @@ class SessionTerminalView: TerminalView {
     }
     override var canBecomeFirstResponder: Bool { acceptsInput && super.canBecomeFirstResponder }
     func pageHistory(up: Bool) {
-        if getTerminal().isCurrentBufferAlternate {
-            if acceptsInput { send(up ? EscapeSequences.cmdPageUp : EscapeSequences.cmdPageDown) }
-        } else {
-            let bottom = max(0, contentSize.height - bounds.height)
-            let next = contentOffset.y + (up ? -1 : 1) * bounds.height * 0.8
-            setContentOffset(CGPoint(x: 0, y: min(bottom, max(0, next))), animated: false)
-            flashScrollIndicators()
-        }
+        guard acceptsInput || !getTerminal().isCurrentBufferAlternate else { return }
+        pageVisibleHistory(up: up)
     }
     func jumpToLatest() {
-        setContentOffset(CGPoint(x: 0, y: max(0, contentSize.height - bounds.height)), animated: false)
+        followLatestOutput()
     }
     override init(frame: CGRect, font: UIFont?) {
         super.init(frame: frame, font: font)
@@ -264,7 +259,7 @@ final class TerminalInputAccessory: UIInputView {
             }
             button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(repeatArrow(_:))))
         }
-        addKey(nil, symbol: "return", label: "Enter") { $0.insertText("\n") }
+        addKey(nil, symbol: "return", label: "Enter") { $0.pressTerminalReturn() }
         addKey("Esc", label: "Escape") { $0.send([27]) }
         control = makeButton("Ctrl", label: "Control") { [weak self] in
             guard let self, let terminal = self.terminal else { return }

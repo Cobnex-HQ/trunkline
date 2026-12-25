@@ -13,6 +13,7 @@
 #import "CryptoManager.h"
 #import "TemporaryApp.h"
 #import "ServerInfoResponse.h"
+#import <Security/Security.h>
 
 #include <libxml2/libxml/xmlreader.h>
 #include <string.h>
@@ -155,21 +156,6 @@
         // If the fallback error code was detected, issue the fallback request
         if (request.response.statusCode == request.fallbackError && request.fallbackRequest != NULL) {
             Log(LOG_D, @"Request failed with fallback error code: %d", request.fallbackError);
-            request.request = request.fallbackRequest;
-            request.fallbackError = 0;
-            request.fallbackRequest = NULL;
-            [self executeRequestSynchronously:request];
-        }
-    }
-    else if (respError && [respError code] == NSURLErrorServerCertificateUntrusted) {
-        // We must have a pinned cert for HTTPS. If we fail, it must be due to
-        // a non-matching cert, not because we had no cert at all.
-        assert(_serverCert != nil);
-
-        if (request.fallbackRequest) {
-            // This will fall back to HTTP on serverinfo queries to allow us to pair again
-            // and get the server cert updated.
-            Log(LOG_D, @"Attempting fallback request after certificate trust failure");
             request.request = request.fallbackRequest;
             request.fallbackError = 0;
             request.fallbackRequest = NULL;
@@ -352,41 +338,19 @@
 }
 
 - (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(nonnull void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * __nullable))completionHandler {
-    // Allow untrusted server certificates
     if([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust])
     {
-        if (SecTrustGetCertificateCount(challenge.protectionSpace.serverTrust) != 1) {
-            Log(LOG_E, @"Server certificate count mismatch");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
+        SecTrustRef trust = challenge.protectionSpace.serverTrust;
+        NSArray *chain = trust ? CFBridgingRelease(SecTrustCopyCertificateChain(trust)) : nil;
+        SecCertificateRef leaf = (__bridge SecCertificateRef)chain.firstObject;
+        NSData *certificate = leaf ? CFBridgingRelease(SecCertificateCopyData(leaf)) : nil;
+        if (!certificate || !_serverCert || ![_serverCert isEqualToData:certificate]) {
+            Log(LOG_E, @"Server certificate does not match the saved desktop certificate");
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
             return;
         }
-
-        SecCertificateRef actualCert = SecTrustGetCertificateAtIndex(challenge.protectionSpace.serverTrust, 0);
-        if (actualCert == nil) {
-            Log(LOG_E, @"Server certificate parsing error");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
-            return;
-        }
-
-        CFDataRef actualCertData = SecCertificateCopyData(actualCert);
-        if (actualCertData == nil) {
-            Log(LOG_E, @"Server certificate data parsing error");
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
-            return;
-        }
-
-        if (!CFEqual(actualCertData, (__bridge CFDataRef)_serverCert)) {
-            Log(LOG_E, @"Server certificate mismatch");
-            CFRelease(actualCertData);
-            completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, NULL);
-            return;
-        }
-
-        CFRelease(actualCertData);
-
-        // Allow TLS handshake to proceed
         completionHandler(NSURLSessionAuthChallengeUseCredential,
-                          [NSURLCredential credentialForTrust: challenge.protectionSpace.serverTrust]);
+                          [NSURLCredential credentialForTrust:trust]);
     }
     // Respond to client certificate challenge with our certificate
     else if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate])

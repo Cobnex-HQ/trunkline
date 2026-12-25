@@ -16,6 +16,8 @@ final class ClientControls: ObservableObject {
     @Published private(set) var selectedWindowAppPID: Int32?
     var send: ((WireMessage) -> Void)?
     var onDisplaySelection: ((DesktopCaptureDisplay) -> Void)?
+    @Published private(set) var awaitingTabletRefresh = false
+    private var pendingTabletRequest: UUID?
     private var pendingDisplay: DesktopCaptureDisplay?
     private var restoredDisplay = false
     private var timeout: Task<Void, Never>?
@@ -37,7 +39,7 @@ final class ClientControls: ObservableObject {
         else { refresh() }
     }
     func refresh(automatically: Bool = false) {
-        guard !isRefreshing else { return }
+        guard !isRefreshing, pendingTabletRequest == nil else { return }
         if !automatically { expandedWindowList = false }
         beginRefresh(preserveWindows: automatically && expandedWindowList, automatically: automatically)
     }
@@ -66,6 +68,11 @@ final class ClientControls: ObservableObject {
     }
     func perform(_ action: MacControlAction, confirmed: Bool = false) {
         guard pending == nil else { return }
+        if case .tabletDesktop = action {
+            guard snapshot?.supportsTabletDesktop == true, !isRefreshing else {
+                error = "Refresh displays before creating an iPad desktop."; return
+            }
+        }
         if case let .desktopBitrate(session, kbps) = action {
             guard let quality = snapshot?.desktopQuality, quality.isAvailable,
                   quality.session == session, kbps <= quality.maximum else {
@@ -105,12 +112,14 @@ final class ClientControls: ObservableObject {
         pendingDisplay = nil
         if case let .desktopDisplay(id) = action { pendingDisplay = snapshot?.desktopDisplays?.displays.first { $0.id == id } }
         let request = MacControlRequest(action: action)
+        if case .tabletDesktop = action { pendingTabletRequest = request.id }
         pending = request.id; error = nil
         timeout?.cancel()
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
             guard let self, self.pending == request.id else { return }
             self.pending = nil; self.error = "The Mac didn’t confirm this action. Refresh before trying again."
+            self.pendingTabletRequest = nil
             self.pendingDisplay = nil
             self.lastResult = MacControlResult(id: request.id, error: self.error)
         }
@@ -131,6 +140,7 @@ final class ClientControls: ObservableObject {
             // Correlation metadata must not redraw an otherwise unchanged screen.
             var presented = snapshot; presented.requestID = nil
             if self.snapshot != presented { self.snapshot = presented }
+            awaitingTabletRefresh = false
             let shouldRefresh = queuedWindowRefresh && !hasCurrentWindowList
             queuedWindowRefresh = false
             if shouldRefresh { refresh() }
@@ -139,6 +149,10 @@ final class ClientControls: ObservableObject {
             guard result.id == pending else { return true }
             let display = pendingDisplay; pendingDisplay = nil
             timeout?.cancel(); timeout = nil; pending = nil; error = result.error; lastResult = result
+            if pendingTabletRequest == result.id {
+                pendingTabletRequest = nil
+                awaitingTabletRefresh = result.error == nil
+            }
             if result.error == nil, let display { onDisplaySelection?(display) }
             refresh(); return true
         default: return false
@@ -153,6 +167,7 @@ final class ClientControls: ObservableObject {
         perform(.desktopDisplay(display.id))
     }
     func reset() {
+        pendingTabletRequest = nil; awaitingTabletRefresh = false
         timeout?.cancel(); timeout = nil
         refreshTimeout?.cancel(); refreshTimeout = nil
         isRefreshing = false; isUserRefreshing = false; refreshError = nil

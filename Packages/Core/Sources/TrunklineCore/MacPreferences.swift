@@ -11,7 +11,12 @@ public enum ClipboardSyncMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum ConnectionRoutePreference: String, Codable, Sendable {
+    case automatic, local, away
+}
+
 public struct MacPreferences: Codable, Equatable, Sendable {
+    public var connectionRoute: ConnectionRoutePreference = .automatic
     public var clipboard: ClipboardSyncMode = .off
     public var profile: StreamProfile = .responsive
     public var inputMode: DesktopInputMode = .directTouch
@@ -21,10 +26,11 @@ public struct MacPreferences: Codable, Equatable, Sendable {
     public var displayID: String?
     public init() {}
     private enum CodingKeys: String, CodingKey {
-        case clipboard, profile, inputMode, pacing, adaptiveQuality, statistics, displayID
+        case connectionRoute, clipboard, profile, inputMode, pacing, adaptiveQuality, statistics, displayID
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        connectionRoute = (try? values.decode(ConnectionRoutePreference.self, forKey: .connectionRoute)) ?? .automatic
         clipboard = (try? values.decode(ClipboardSyncMode.self, forKey: .clipboard)) ?? .off
         profile = (try? values.decode(StreamProfile.self, forKey: .profile)) ?? .responsive
         inputMode = (try? values.decode(DesktopInputMode.self, forKey: .inputMode)) ?? .directTouch

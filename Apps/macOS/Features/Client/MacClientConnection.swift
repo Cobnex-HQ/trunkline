@@ -50,13 +50,13 @@ final class MacClientConnection: ObservableObject {
             guard let self, self.generation == id else { return }
             self.lastResponse = Date()
             switch message {
-            case let .accepted(name, display, _):
+            case let .accepted(name, display, features):
                 guard self.phase == .authenticating else { return }
                 self.name = name
                 self.display = display
                 self.phase = .connected
                 self.diagnostic.advance(.connected)
-                self.send(.requestControls())
+                if features?.contains("portableOnly") != true { self.send(.requestControls()) }
                 self.onMessage?(message)
             case .pong:
                 if let sent = self.pingSent, self.phase == .connected {

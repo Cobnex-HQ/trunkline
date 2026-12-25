@@ -11,6 +11,19 @@ final class CoreTests: XCTestCase {
         let messages = try parser.append(Data(first.dropFirst(3)) + second)
         XCTAssertEqual(messages, [.text("hello"), .key(code: 36, modifiers: 0)])
     }
+    func testBurstWithPartialNextHeader() throws {
+        let packet = try PacketCodec.encode(.text("burst"))
+        var batch = Data()
+        for _ in 0..<4096 { batch.append(packet) }
+        batch.append(packet.prefix(3))
+        var parser = PacketParser()
+        let start = DispatchTime.now().uptimeNanoseconds
+        let messages = try parser.append(batch)
+        print("Burst parse ns", DispatchTime.now().uptimeNanoseconds - start)
+        XCTAssertEqual(messages, Array(repeating: .text("burst"), count: 4096))
+        XCTAssertEqual(try parser.append(Data(packet.dropFirst(3))), [.text("burst")])
+    }
+
     func testRejectsOversizedPacketBeforeBufferingBody() {
         var parser = PacketParser()
         XCTAssertThrowsError(try parser.append(Data([0x7f, 0xff, 0xff, 0xff])))

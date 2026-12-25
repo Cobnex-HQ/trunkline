@@ -14,7 +14,7 @@ final class AdaptiveDesktopQuality: ObservableObject {
               let state = controls.snapshot?.desktopQuality, state.isAvailable, state.applied > 0 else { return }
         if session != state.session {
             session = state.session
-            policy = AdaptiveStreamPolicy(maximumKbps: min(ceiling, state.maximum))
+            policy = AdaptiveStreamPolicy(maximumKbps: min(ceiling, state.maximum), appliedKbps: state.applied)
         }
         guard let kbps = policy?.observe(loss: loss, sampleTime: sampleTime, now: now) else { return }
         controls.perform(.desktopBitrate(session: state.session, kbps: kbps))

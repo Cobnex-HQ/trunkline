@@ -6,7 +6,7 @@ import Combine
 
 @MainActor
 final class AwayAccessHost: ObservableObject {
-    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: "away-access-enabled")
+    @Published private(set) var enabled = UserDefaults.standard.object(forKey: "away-access-enabled") as? Bool ?? true
     @Published private(set) var status = "Away access is off"
     @Published private(set) var ticket: RemoteAccessTicket?
     @Published private(set) var busy = false
@@ -27,9 +27,8 @@ final class AwayAccessHost: ObservableObject {
         setup = Task { [weak self] in
             guard let self else { return }
             do {
-                if !FileManager.default.fileExists(atPath: directory.path) {
-                    try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    _ = try await command(["pair", directory.path])
+                try await Self.ensurePairing(in: directory) { staging in
+                    _ = try await self.command(["pair", staging.path])
                 }
                 try Task.checkCancellation()
                 let helperURL = directory.appendingPathComponent("helper.txt")
@@ -39,6 +38,7 @@ final class AwayAccessHost: ObservableObject {
                     if (try? await command(["check-helper", "--helper", saved, "--seconds", "15"])) == nil { helper = nil }
                 }
                 if helper == nil {
+                    try Task.checkCancellation()
                     status = "Finding a connection setup helper…"
                     let lines = try await command(["discover", "--seconds", "60"])
                     guard let reservation = lines.first(where: { $0["event"] as? String == "helper_reserved" }),
@@ -54,6 +54,7 @@ final class AwayAccessHost: ObservableObject {
                         let address = quic.contains("/p2p/") ? quic : quic + "/p2p/" + peer
                         if (try? await command(["check-helper", "--helper", address, "--seconds", "15"])) != nil { helper = address }
                     }
+                    try Task.checkCancellation()
                     try helper!.write(to: helperURL, atomically: true, encoding: .utf8)
                     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: helperURL.path)
                 }
@@ -68,6 +69,42 @@ final class AwayAccessHost: ObservableObject {
                 busy = false; setup = nil; status = error.localizedDescription
             }
         }
+    }
+    static func ensurePairing(in directory: URL, generate: (URL) async throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard try !hasCompletePair(in: directory) else { return }
+        let files = FileManager.default
+        let parent = directory.deletingLastPathComponent()
+        let staging = parent.appendingPathComponent(".away-pairing-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: staging) }
+        try await generate(staging)
+        try Task.checkCancellation()
+        guard try hasCompletePair(in: staging) else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "Away pairing files are incomplete. Retry Away access."])
+        }
+        // Another attempt may have published a complete pair while generation was running.
+        guard try !hasCompletePair(in: directory) else { return }
+        let backup = parent.appendingPathComponent(".away-pairing-incomplete-\(UUID())", isDirectory: true)
+        let hadIncompletePair = files.fileExists(atPath: directory.path)
+        if hadIncompletePair { try files.moveItem(at: directory, to: backup) }
+        do { try files.moveItem(at: staging, to: directory) }
+        catch {
+            if hadIncompletePair && !files.fileExists(atPath: directory.path) {
+                try? files.moveItem(at: backup, to: directory)
+            }
+            throw error
+        }
+    }
+    private static func hasCompletePair(in directory: URL) throws -> Bool {
+        for name in ["mac.json", "phone.json"] {
+            let payload: Data
+            do { payload = try Data(contentsOf: directory.appendingPathComponent(name)) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return false }
+            guard let config = try? JSONDecoder().decode(RemoteAccessTicket.Config.self, from: payload),
+                  !config.key.isEmpty, !config.expected.isEmpty else { return false }
+        }
+        return true
     }
     func stop() {
         generation = UUID(); setup?.cancel(); setup = nil

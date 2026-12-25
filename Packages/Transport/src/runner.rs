@@ -156,6 +156,8 @@ pub(crate) async fn run(args: Args) -> Result<bool> {
     if !discover && peer_at(&helper).is_none() {
         bail!("Helper address must include its /p2p/ identity");
     }
+    #[cfg(target_os = "ios")]
+    let helper = crate::session::resolve_helper(helper).await?.remove(0);
     let mut swarm = client(key, expected, discover)?;
     swarm.listen_on("/ip4/0.0.0.0/tcp/0".parse()?)?;
     swarm.listen_on("/ip4/0.0.0.0/udp/0/quic-v1".parse()?)?;

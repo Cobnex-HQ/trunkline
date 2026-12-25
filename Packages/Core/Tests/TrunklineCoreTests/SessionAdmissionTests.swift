@@ -21,4 +21,33 @@ final class SessionAdmissionTests: XCTestCase {
         XCTAssertNil(gate.owner)
         XCTAssertEqual(gate.admit(UUID(), verify: { true }), .accepted)
     }
+
+    func testSameAuthenticatedSessionReplacesStaleConnection() {
+        var gate = SessionAdmission()
+        let first = UUID(), replacement = UUID(), session = UUID()
+        let device = DeviceClaim(name: "iPad")
+        XCTAssertEqual(gate.admit(first, device: device, session: session, verify: { true }), .accepted)
+        XCTAssertEqual(gate.admit(replacement, device: device, session: session, verify: { false }), .invalidCredentials)
+        XCTAssertEqual(gate.admit(replacement, device: device, session: session, verify: { true }, authorize: { false }), .notAuthorized)
+        XCTAssertEqual(gate.owner, first)
+        XCTAssertEqual(gate.admit(replacement, device: device, session: session, verify: { true }), .accepted)
+        gate.release(first)
+        XCTAssertEqual(gate.owner, replacement)
+        gate.release(replacement)
+        XCTAssertNil(gate.owner)
+    }
+
+    func testHandoffRejectsAnotherWindowOrUnverifiedDevice() {
+        var gate = SessionAdmission()
+        let first = UUID(), second = UUID(), session = UUID()
+        let device = DeviceClaim(name: "iPad")
+        XCTAssertEqual(gate.admit(first, device: device, session: session, verify: { true }), .accepted)
+        let otherDevice = DeviceClaim(name: device.name)
+        let wrongSecret = DeviceClaim(id: device.id, name: device.name)
+        for (claim, sessionID) in [(otherDevice, session), (wrongSecret, session), (device, UUID())] {
+            XCTAssertEqual(gate.admit(second, device: claim, session: sessionID, verify: { XCTFail("Busy connection verified a passcode"); return true }), .busy)
+        }
+        XCTAssertEqual(gate.admit(second, device: device, session: nil, verify: { true }), .busy)
+        XCTAssertEqual(gate.owner, first)
+    }
 }

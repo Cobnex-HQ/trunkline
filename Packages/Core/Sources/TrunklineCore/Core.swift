@@ -22,17 +22,17 @@ public struct VideoFrame: Codable, Equatable, Sendable {
     public let width: Int
     public let height: Int
     public var isKeyframe: Bool {
-        let data = Array(bytes)
-        var offset = 0
+        let data = bytes
+        var offset = data.startIndex
         var found = false
-        while offset + 4 <= data.count {
+        while offset + 4 <= data.endIndex {
             let size = data[offset..<(offset+4)].reduce(0) { ($0 << 8) | Int($1) }
             offset += 4
-            guard size > 0, size <= data.count - offset else { return false }
+            guard size > 0, size <= data.endIndex - offset else { return false }
             if data[offset] & 0x1f == 5 { found = true }
             offset += size
         }
-        return offset == data.count && found
+        return offset == data.endIndex && found
     }
     public init(bytes: Data, sps: Data, pps: Data, width: Int, height: Int) {
         self.bytes = bytes; self.sps = sps; self.pps = pps; self.width = width; self.height = height
@@ -67,12 +67,17 @@ public enum FileFeature: String, CaseIterable, Sendable {
 public enum WireMessage: Codable, Equatable, Sendable {
     case authenticate(passcode: String, device: DeviceClaim? = nil)
     case accepted(name: String, display: DesktopDisplay, fileFeatures: [String]? = nil)
+    case awayTicket(RemoteAccessTicket)
     case failure(String, cause: ConnectionFailureCause? = nil)
+    case openPortableStream(profile: StreamProfile, tablet: Bool, audio: Bool)
     case startStream(profile: StreamProfile)
     case video(VideoFrame)
     case audio(AudioPacket)
     case setAudioEnabled(Bool)
     case requestKeyframe
+    case requestDesktopImage
+    case desktopImage(Data)
+    case desktopClick(x: Double, y: Double)
     case stopStream
     case pairDesktop(DesktopPairRequest)
     case requestControls(windowAppPID: Int32? = nil, requestID: UUID? = nil, windowCursor: UUID? = nil, preserveWindows: Bool? = nil)
@@ -118,7 +123,7 @@ public enum WireMessage: Codable, Equatable, Sendable {
     case pong
     public var isValidInput: Bool {
         switch self {
-        case let .pointer(x, y, _): x.isFinite && y.isFinite && (0...1).contains(x) && (0...1).contains(y)
+        case let .pointer(x, y, _), let .desktopClick(x, y): x.isFinite && y.isFinite && (0...1).contains(x) && (0...1).contains(y)
         case let .scroll(dx, dy): dx.isFinite && dy.isFinite && abs(dx) <= 1000 && abs(dy) <= 1000
         case let .text(text): text.utf16.count <= 4096
         case let .key(code, modifiers): code <= 126 && modifiers & ~UInt64(0x1e0000) == 0
@@ -198,13 +203,17 @@ public struct PacketParser {
     public mutating func append(_ data: Data) throws -> [WireMessage] {
         buffer.append(data)
         var result: [WireMessage] = []
-        while buffer.count >= 4 {
-            let size = buffer.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+        // Compact the unconsumed suffix just once, even for a burst of small packets.
+        var cursor = buffer.startIndex
+        while buffer.endIndex - cursor >= 4 {
+            let body = cursor + 4
+            let size = buffer[cursor..<body].reduce(0) { ($0 << 8) | Int($1) }
             guard size > 0, size <= PacketCodec.maximumSize else { throw MacPhoneError.invalidPacket }
-            guard buffer.count >= size + 4 else { break }
-            result.append(try PacketCodec.decode(buffer.subdata(in: 4..<(size + 4))))
-            buffer = Data(buffer.dropFirst(size + 4))
+            guard buffer.endIndex - body >= size else { break }
+            result.append(try PacketCodec.decode(buffer.subdata(in: body..<(body + size))))
+            cursor = body + size
         }
+        if cursor != buffer.startIndex { buffer = Data(buffer[cursor...]) }
         return result
     }
 }

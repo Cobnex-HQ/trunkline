@@ -145,7 +145,7 @@ final class ClientFiles: ObservableObject {
                     client.progress = 1; client.list(client.path)
                 }
             case let .downloadStarted(id, name, size):
-                guard transferName != nil, incoming == nil, outgoing == nil, !diskPending, !name.isEmpty, name == URL(fileURLWithPath: name).lastPathComponent, !name.contains("/"), name != ".", name != ".." else { throw IncomingTransfer.TransferError.invalidChunk }
+                guard transferName == name, incoming == nil, outgoing == nil, !diskPending, !name.isEmpty, name == URL(fileURLWithPath: name).lastPathComponent, !name.contains("/"), name != ".", name != ".." else { throw IncomingTransfer.TransferError.invalidChunk }
                 downloadedURL = nil; incoming = id; armDeadline()
                 performDiskWork({ try $0.openDownload(name: name, size: size) }) { client, _ in
                     client.armDeadline(); client.send?(.requestChunk(id: id, offset: 0))

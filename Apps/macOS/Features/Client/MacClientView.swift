@@ -10,6 +10,18 @@ struct MacClientView: View {
     private var busy: Bool { model.preparing || (model.connection.phase != .disconnected && !connected) }
     @State private var diagnostics = false
     var body: some View {
+        if connected && model.portable.enabled {
+            VStack {
+                if let error = model.error { Text(error).foregroundStyle(.red) }
+                if model.streaming {
+                    HStack { Text(model.status); Button("Stop stream") { model.stopDesktop() } }
+                }
+                PortableDesktopView(viewer: model.portable, name: model.connection.name, files: model.files,
+                                    openStream: model.openDesktop, send: model.connection.send, disconnect: model.disconnect)
+            }
+        } else { regularContent }
+    }
+    private var regularContent: some View {
         Form {
             if connected {
                 Section {

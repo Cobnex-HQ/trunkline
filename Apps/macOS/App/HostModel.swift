@@ -11,6 +11,7 @@ import IOKit.pwr_mgt
 final class HostModel: ObservableObject {
     @Published private(set) var deviceAccess = DeviceAccessPolicy()
     @Published private(set) var updatingDeviceAccess = false
+    private let portableCapture = PortableCapture()
     private var devicePolicyURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Trunkline/device-access.json")
@@ -44,7 +45,7 @@ final class HostModel: ObservableObject {
             stop()
             resumableFiles = ResumableFileService()
             try await sunshine.resetPairings()
-            if restartSharing { await start() }
+            if restartSharing { await startOnLaunchIfReady() }
         } catch {
             stop()
             self.error = "Sharing is off. Device access could not be updated safely. " + error.localizedDescription
@@ -62,7 +63,7 @@ final class HostModel: ObservableObject {
         panel.message = "Only this folder will be accessible through Trunkline file transfer."
         if panel.runModal() == .OK, let url = panel.url, url.path != sharedFolderPath {
             HostSharingAction.changeFolder.perform(connected: isConnected, runningTerminals: terminals.runningCount) {
-                stop(); sharedFolderPath = url.path
+                disableSharing(); sharedFolderPath = url.path
                 UserDefaults.standard.set(url.path, forKey: "shared-folder")
             }
         }
@@ -82,6 +83,8 @@ final class HostModel: ObservableObject {
     private var snapshotTask: Task<Void, Never>?
     private let desktopPairing = DesktopPairingCoordinator()
     private var startup = AccessStartup()
+    private let defaults: UserDefaults
+    private static let sharingEnabledKey = "host-sharing-enabled"
     private var startupTimeout: Task<Void, Never>?
     private var channels: [UUID: SecureChannel] = [:]
     private var admission = SessionAdmission()
@@ -93,11 +96,14 @@ final class HostModel: ObservableObject {
     let away = AwayAccessHost()
     private var awayObservation: AnyCancellable?
     private var awayAwakeObservation: AnyCancellable?
+    private var awayTicketObservation: AnyCancellable?
+    private var activeDeviceReceivesAwayTicket = false
     let sunshine = DesktopHost()
     let keepAwake = KeepAwakeManager()
     let terminals = TerminalSessions()
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         if FileManager.default.fileExists(atPath: devicePolicyURL.path) {
             do { deviceAccess = try JSONDecoder().decode(DeviceAccessPolicy.self, from: Data(contentsOf: devicePolicyURL)) }
             catch {
@@ -107,6 +113,10 @@ final class HostModel: ObservableObject {
             }
         }
         awayObservation = away.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+        awayTicketObservation = away.$ticket.sink { [weak self] ticket in
+            guard let self, let ticket, self.activeDeviceReceivesAwayTicket, let id = self.activeID else { return }
+            self.channels[id]?.send(.awayTicket(ticket))
+        }
         awayAwakeObservation = away.$enabled.combineLatest($isRunning).sink { [weak self] enabled, running in
             self?.keepAwake.setAwayAccessActive(enabled && running)
         }
@@ -120,19 +130,32 @@ final class HostModel: ObservableObject {
     func authorizeCredentials() async {
         do {
             try await Task.detached {
-                for key in ["host-passcode", "identity-password", "sunshine-management-password"] {
+                for key in ["host-passcode", "identity-password"] {
                     _ = try SecretStore.readHostSecret(key, allowInteraction: true)
                 }
             }.value
-            await start()
+            await startOnLaunchIfReady()
         } catch { self.error = error.localizedDescription }
     }
     var pairingLink: String {
         (try? PairingDetails(host: address, port: 47995, fingerprint: fingerprint, remote: away.ticket))?.link ?? ""
     }
     func startOnLaunchIfReady() async {
-        guard HostLaunchPolicy.shouldStartAccess(hasPasscode: hasPasscode) else { return }
+        let sharingEnabled = defaults.object(forKey: Self.sharingEnabledKey) as? Bool
+        guard HostLaunchPolicy.shouldStartAccess(hasPasscode: hasPasscode, sharingEnabled: sharingEnabled) else { return }
         await start()
+    }
+    func enableSharing() async {
+        defaults.set(true, forKey: Self.sharingEnabledKey)
+        await start()
+    }
+    func disableSharing() {
+        defaults.set(false, forKey: Self.sharingEnabledKey)
+        stop()
+    }
+    func restartDesktop() async {
+        guard startup.isRunning else { return }
+        await sunshine.restart()
     }
     @discardableResult func savePasscode(_ passcode: String) -> Bool {
         guard HostSharingAction.changePasscode.perform(connected: isConnected, runningTerminals: terminals.runningCount, operation: {}) else { return false }
@@ -142,12 +165,12 @@ final class HostModel: ObservableObject {
             try SecretStore.write(JSONEncoder().encode(record), key: "host-passcode")
             hasPasscode = true
             // Changing the passcode revokes every current connection.
-            stop()
+            disableSharing()
             return true
         } catch { self.error = error.localizedDescription; return false }
     }
     func requestTurnOffSharing() {
-        HostSharingAction.turnOff.perform(connected: isConnected, runningTerminals: terminals.runningCount) { stop() }
+        HostSharingAction.turnOff.perform(connected: isConnected, runningTerminals: terminals.runningCount) { disableSharing() }
     }
     func requestDisconnectDevice() {
         HostSharingAction.disconnect.perform(connected: isConnected, runningTerminals: terminals.runningCount) { disconnect() }
@@ -166,7 +189,7 @@ final class HostModel: ObservableObject {
         }
         #endif
     }
-    func start() async {
+    private func start() async {
         guard hasPasscode, let token = startup.begin() else { return }
         isStarting = true; error = nil; status = "Preparing secure connection…"
         recordReadiness("preparing")
@@ -185,7 +208,6 @@ final class HostModel: ObservableObject {
             guard startup.accepts(token) else { return }
             authentication = prepared.0
             let identity = prepared.1
-            try sunshine.prepareCredentials()
             fingerprint = identity.fingerprint
             let tls = NWProtocolTLS.Options()
             guard let protocolIdentity = sec_identity_create(identity.identity) else { throw MacPhoneError.cryptoFailure }
@@ -193,6 +215,9 @@ final class HostModel: ObservableObject {
             sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
             let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
             let listener = try NWListener(using: NWParameters(tls: tls, tcp: tcp), on: 47995)
+            if let hostname = SCDynamicStoreCopyLocalHostName(nil) as String? {
+                listener.service = LocalPairingService.advertisement(fingerprint: identity.fingerprint, hostname: hostname + ".local")
+            }
             listener.newConnectionHandler = { [weak self] connection in
                 DispatchQueue.main.async {
                     guard let self, self.startup.accepts(token) else { connection.cancel(); return }
@@ -210,8 +235,10 @@ final class HostModel: ObservableObject {
                     self.status = "Ready for your iPhone or iPad"
                     self.recordReadiness("ready")
                     self.away.start()
-                    self.sunshine.setEnabled(true)
-                    Task { await self.sunshine.start() }
+                    Task { [weak self] in
+                        guard let self, self.startup.accepts(token) else { return }
+                        await self.sunshine.start()
+                    }
                 case let .failed(error): self.error = error.localizedDescription; self.stop()
                 case .waiting: self.status = "Waiting for the network…"
                 default: break
@@ -242,7 +269,23 @@ final class HostModel: ObservableObject {
     }
     func disconnect() {
         sunshine.stop()
+        admission.preventHandoff()
         if let activeID { channels[activeID]?.reject("Disconnected on Mac.") }
+    }
+    private func authorizeDevice(_ device: DeviceClaim?, channel: SecureChannel) -> Bool {
+        var policy = deviceAccess
+        let decision = policy.authenticate(device)
+        do { try saveDeviceAccess(policy) }
+        catch {
+            channel.reject("Device approval could not be saved on the Mac.", cause: .deviceApprovalRequired)
+            return false
+        }
+        guard decision == .allowed else {
+            let cause: ConnectionFailureCause = decision == .revoked ? .deviceRevoked : .deviceApprovalRequired
+            channel.reject(cause.guidance, cause: cause)
+            return false
+        }
+        return true
     }
     private func accept(_ connection: NWConnection) {
         guard channels.count < 4, limiter.isAllowed() else { connection.cancel(); return }
@@ -256,7 +299,7 @@ final class HostModel: ObservableObject {
         let watchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak channel] _ in
             MainActor.assumeIsolated {
             if Date().timeIntervalSince(acceptedAt) > 8 * 3600 {
-                channel?.reject("Session expired. Connect again.")
+                channel?.reject(ConnectionFailureCause.sessionExpired.guidance, cause: .sessionExpired)
             } else if (!authenticated && Date().timeIntervalSince(acceptedAt) > 15) || Date().timeIntervalSince(lastActivity) > 40 {
                 channel?.close("Session expired. Connect again.")
             }
@@ -270,7 +313,10 @@ final class HostModel: ObservableObject {
                     channel.reject("Authentication failed. Try again in one minute.", cause: .rateLimited); return
                 }
                 let authentication = self.authentication
-                switch self.admission.admit(id, verify: { authentication?.verify(passcode) == true }) {
+                let previousID = self.activeID
+                switch self.admission.admit(id, device: device, session: device?.connectionSession,
+                    verify: { authentication?.verify(passcode) == true },
+                    authorize: { self.authorizeDevice(device, channel: channel) }) {
                 case .busy:
                     channel.reject("This Mac is in use on another device. Disconnect there before connecting here.", cause: .hostBusy)
                     return
@@ -278,27 +324,23 @@ final class HostModel: ObservableObject {
                     self.limiter.recordFailure(); self.persistLimiter()
                     channel.reject("Incorrect connection passcode. After five attempts, wait one minute.", cause: .authenticationRejected)
                     return
-                case .accepted: break
-                }
-                var policy = self.deviceAccess
-                let decision = policy.authenticate(device)
-                do { try self.saveDeviceAccess(policy) }
-                catch {
-                    self.admission.release(id)
-                    channel.reject("Device approval could not be saved on the Mac.", cause: .deviceApprovalRequired)
-                    return
-                }
-                guard decision == .allowed else {
-                    self.admission.release(id)
-                    let cause: ConnectionFailureCause = decision == .revoked ? .deviceRevoked : .deviceApprovalRequired
-                    channel.reject(cause.guidance, cause: cause)
-                    return
+                case .notAuthorized: return
+                case .accepted:
+                    if let previousID {
+                        self.channels[previousID]?.close()
+                        self.resetSessionResources()
+                    }
                 }
                 self.limiter.reset(); self.persistLimiter()
                 authenticated = true; self.isConnected = true
                 self.status = "Your device is connected"
                 self.recordReadiness("authenticated")
-                if self.sunshine.desktopEnabled { Task { await self.sunshine.start() } }
+                if self.sunshine.desktopEnabled {
+                    Task { [weak self] in
+                        guard let self, self.activeID == id else { return }
+                        await self.sunshine.start()
+                    }
+                }
                 self.terminals.send = { [weak channel] in channel?.send($0) }
                 self.keepAwake.setSessionActive(true)
                 let screen = NSScreen.main?.frame.size
@@ -307,7 +349,11 @@ final class HostModel: ObservableObject {
                     height: max(1, Int(screen?.height ?? 9))
                 )
                 channel.send(.accepted(name: Host.current().localizedName ?? "Mac", display: display,
-                                       fileFeatures: FileFeature.allCases.map(\.rawValue)))
+                                       fileFeatures: ["macWorkspaceV1"] + FileFeature.allCases.map(\.rawValue) + (self.sunshine.desktopEnabled ? self.portableCapture.features : [])))
+                self.activeDeviceReceivesAwayTicket = device?.receivesAwayTicket == true
+                if self.activeDeviceReceivesAwayTicket, let ticket = self.away.ticket {
+                    channel.send(.awayTicket(ticket))
+                }
                 return
             }
             if self.terminals.handle(message) { return }
@@ -320,10 +366,12 @@ final class HostModel: ObservableObject {
                 guard self.snapshotTask == nil else { return }
                 self.snapshotTask = Task { [weak self, weak channel] in
                     guard let self else { return }
-                    defer { self.snapshotTask = nil }
+                    defer { if self.activeID == id { self.snapshotTask = nil } }
                     var state = await self.controls.snapshot(windowAppPID: windowAppPID, requestID: requestID, windowCursor: windowCursor, preserveWindows: preserveWindows == true)
                     guard !Task.isCancelled, self.activeID == id else { return }
                     state.desktopDisplays = self.sunshine.displaySelection
+                    state.supportsTabletDesktop = self.sunshine.supportsTabletDesktop
+                    state.tabletDisplayID = self.sunshine.tabletDisplayID
                     state.desktopQuality = self.sunshine.qualityState
                     state.inputAccess = CGPreflightPostEventAccess()
                     state.screenCaptureAccess = CGPreflightScreenCaptureAccess()
@@ -335,8 +383,11 @@ final class HostModel: ObservableObject {
                 }
                 self.controlsTask = Task { [weak self, weak channel] in
                     guard let self else { return }
-                    defer { self.controlsTask = nil }
-                    let result = await self.controls.perform(request, selectDesktopDisplay: { [weak self] displayID in
+                    defer { if self.activeID == id { self.controlsTask = nil } }
+                    let result = await self.controls.perform(request, createTabletDesktop: { [weak self] size in
+                        guard let self else { throw CancellationError() }
+                        try await self.sunshine.createTabletDesktop(size)
+                    }, selectDesktopDisplay: { [weak self] displayID in
                         guard let self else { throw CancellationError() }
                         try await self.sunshine.selectDisplay(displayID)
                     }, setDesktopBitrate: { [weak self] session, kbps in
@@ -355,6 +406,33 @@ final class HostModel: ObservableObject {
                         if !Task.isCancelled, self.activeID == id { channel?.send(.operationError("Desktop pairing failed. " + error.localizedDescription, context: .init(.desktop, requestID: request.token))) }
                     }
                 }
+            case let .openPortableStream(profile, tablet, audio):
+                guard self.sunshine.desktopEnabled, self.portableCapture.nativeEnabled,
+                      let display = tablet ? self.sunshine.tabletDisplayID.flatMap(UInt32.init) : CGMainDisplayID() else {
+                    channel.send(.operationError("Enable Android streaming or create the tablet display first.", context:.init(.desktop)))
+                    return
+                }
+                channel.portableMediaEnabled = true
+                self.portableCapture.stream(display:display, profile:profile, audio:audio, channel:channel) { [weak self] in
+                    guard let self, self.activeID == id, self.sunshine.desktopEnabled else { return false }
+                    return tablet ? self.sunshine.tabletDisplayID == String(display) : CGMainDisplayID() == display
+                }
+            case .stopStream: self.portableCapture.stopStream()
+            case .requestKeyframe: self.portableCapture.requestKeyframe()
+            case .pointer, .text, .key, .scroll:
+                if self.sunshine.desktopEnabled { self.portableCapture.handleInput(message) }
+            case .requestDesktopImage:
+                guard self.activeID == id, self.sunshine.desktopEnabled else {
+                    channel.send(.operationError("Desktop sharing is off.", context: .init(.general)))
+                    return
+                }
+                self.portableCapture.request { [weak self, weak channel] data in
+                    guard let self, self.activeID == id else { return }
+                    if self.sunshine.desktopEnabled, let data { channel?.send(.desktopImage(data)) }
+                    else { channel?.send(.operationError("Check desktop sharing and screen recording permission.", context: .init(.general))) }
+                }
+            case let .desktopClick(x, y):
+                if self.activeID == id, self.sunshine.desktopEnabled { self.portableCapture.click(x: x, y: y) }
             case .ping: channel.send(.pong)
             default:
                 channel.send(.operationError("Unsupported companion operation.", context: .init(.general)))
@@ -370,13 +448,19 @@ final class HostModel: ObservableObject {
         channel.start()
     }
     private func endSession() {
+        if let activeID { admission.release(activeID) }
+        isConnected = false
+        resetSessionResources()
+        keepAwake.setSessionActive(false)
+    }
+    private func resetSessionResources() {
+        portableCapture.reset()
+        activeDeviceReceivesAwayTicket = false
         controlsTask?.cancel(); controlsTask = nil
         snapshotTask?.cancel(); snapshotTask = nil
         desktopPairing.cancel()
         sunshine.stop()
-        if let activeID { admission.release(activeID) }; isConnected = false
         terminals.detach()
-        keepAwake.setSessionActive(false)
     }
     private func persistLimiter() { UserDefaults.standard.set(try? JSONEncoder().encode(limiter), forKey: "attempt-limiter") }
 }

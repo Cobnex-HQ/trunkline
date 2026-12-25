@@ -68,23 +68,15 @@ struct ConnectView: View {
                     } else {
                         TrunklineSection {
                             macSelector
-                            if model.hasAwayAccess {
-                                Picker("Route", selection: $model.useAwayAccess) {
-                                    Text("Local Wi-Fi").tag(false)
-                                    Text("Away").tag(true)
-                                }
-                                .pickerStyle(.segmented)
-                                .disabled(connecting)
-                            }
                         }
 
                         TrunklineSection {
-                            if !savedUnlock {
+                            if !savedUnlock && !model.isReconnectPaused {
                                 ConnectionPasscodeField(text: $model.passcode, focused: $passcodeFocused,
                                                         enabled: !connecting, submit: connect)
                                     .id("connection-passcode")
                             }
-                            if !connecting && !savedUnlock {
+                            if !connecting && !savedUnlock && !model.isReconnectPaused {
                                 Toggle("Save passcode", isOn: $model.rememberPasscode)
                             }
                             if connecting {
@@ -93,7 +85,7 @@ struct ConnectView: View {
                                 connectionActions
                             }
                         } footer: {
-                            if !savedUnlock && !connecting && verticalSizeClass != .compact {
+                            if !savedUnlock && !connecting && !model.isReconnectPaused && verticalSizeClass != .compact {
                                 Text("Save the passcode to reconnect with Face ID, Touch ID or your device passcode after closing the app.")
                             }
                         }
@@ -161,7 +153,7 @@ struct ConnectView: View {
                 }
             }
             .sheet(isPresented: $diagnostics) {
-                ConnectionDiagnosticsView(diagnostic: model.diagnostic, snapshot: model.controls.snapshot)
+                ConnectionDiagnosticsView(diagnostic: model.diagnostic, snapshot: model.controls.snapshot, timing: model.startupTiming)
             }
             .sheet(isPresented: $scanner) {
                 PairingScanner { link in
@@ -217,8 +209,9 @@ struct ConnectView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(pairing == nil ? "Choose a saved Mac" : model.name)
                         .font(.subheadline.weight(.semibold)).foregroundStyle(Color(uiColor: .label))
-                    Text(pairing == nil ? "Your Macs" : model.useAwayAccess ? "Away access" : "Local network")
-                        .font(.caption).foregroundStyle(Color(uiColor: .secondaryLabel))
+                    if pairing == nil {
+                        Text("Your Macs").font(.caption).foregroundStyle(Color(uiColor: .secondaryLabel))
+                    }
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.up.chevron.down").font(.caption.weight(.semibold))
@@ -238,7 +231,7 @@ struct ConnectView: View {
                 if savedUnlock { Task { await model.unlockSaved() } }
                 else { connect() }
             } label: {
-                Text(savedUnlock ? "Unlock and connect" : "Connect")
+                Text(model.isReconnectPaused ? "Retry" : savedUnlock ? "Unlock and connect" : "Connect")
                     .trunklineActionLabel()
             }
             .trunklineActionStyle(prominent: true)
