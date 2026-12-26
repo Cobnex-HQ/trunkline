@@ -169,6 +169,13 @@ public enum PacketCodec {
                 guard (1...4096).contains(vps.count) else { throw MacPhoneError.invalidPacket }
                 header.append(vps.count)
             }
+            // Include the length in the original allocation. Prefixing an already
+            // populated Data would copy the entire encoded video payload again.
+            let overhead = 1 + 2 * header.count + frame.sps.count + frame.pps.count + (frame.vps?.count ?? 0)
+            guard frame.bytes.count <= maximumSize - overhead else { throw MacPhoneError.invalidPacket }
+            let length = overhead + frame.bytes.count
+            body.reserveCapacity(4 + length)
+            withUnsafeBytes(of: UInt32(length).bigEndian) { body.append(contentsOf: $0) }
             body.append(frame.vps == nil ? 1 : 5)
             for value in header {
                 var number = UInt16(value).bigEndian
@@ -176,6 +183,7 @@ public enum PacketCodec {
             }
             if let vps = frame.vps { body.append(vps) }
             body.append(frame.sps); body.append(frame.pps); body.append(frame.bytes)
+            return body
         } else if case let .terminalOutput(id, bytes, reset) = message {
             guard bytes.count <= 512 * 1024 else { throw MacPhoneError.invalidPacket }
             body.append(3); body.append(contentsOf: id.uuidString.utf8); body.append(reset ? 1 : 0); body.append(bytes)

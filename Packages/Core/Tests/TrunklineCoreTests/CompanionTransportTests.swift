@@ -11,6 +11,20 @@ final class CompanionTransportTests: XCTestCase {
         XCTAssertFalse(ticket.matches(owner: owner, token: UUID(), now: 43))
         XCTAssertFalse(ticket.matches(owner: owner, token: token, now: 52))
     }
+    func testVideoLimitIncludesParameterSetsAndExcludesLengthPrefix() throws {
+        for vps in [nil, Data([64])] {
+            let overhead = vps == nil ? 11 : 14
+            func message(_ size: Int) -> WireMessage {
+                .video(.init(bytes: Data(repeating: 7, count: size), sps: Data([1]), pps: Data([2]),
+                             width: 640, height: 480, vps: vps))
+            }
+            let limit = PacketCodec.maximumSize - overhead
+            let encoded = try PacketCodec.encode(message(limit))
+            XCTAssertEqual(encoded.count, PacketCodec.maximumSize + 4)
+            XCTAssertEqual(Array(encoded.prefix(4)), [0, 64, 0, 0])
+            XCTAssertThrowsError(try PacketCodec.encode(message(limit + 1)))
+        }
+    }
     func testHEVCFrameRoundTripAndTruncatedHeader() throws {
         let frame = VideoFrame(bytes: Data([0,0,0,2,38,1]), sps: Data([66]), pps: Data([68]),
                                width: 1280, height: 720, vps: Data([64]))

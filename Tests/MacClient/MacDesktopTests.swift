@@ -77,6 +77,33 @@ final class MacDesktopTests: XCTestCase {
         wait(for: [packets], timeout: 1)
     }
 
+    func testCompressedVideoBytesSurviveSourceReleaseAndFragmentation() throws {
+        func extract(_ chunks: [Data]) throws -> Data {
+            var storage: CMBlockBuffer?
+            XCTAssertEqual(CMBlockBufferCreateEmpty(allocator: nil, capacity: 2, flags: 0,
+                                                    blockBufferOut: &storage), noErr)
+            let block = try XCTUnwrap(storage)
+            for data in chunks {
+                let offset = block.dataLength
+                XCTAssertEqual(CMBlockBufferAppendMemoryBlock(block, memoryBlock: nil, length: data.count,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                    dataLength: data.count, flags: kCMBlockBufferAssureMemoryNowFlag), noErr)
+                let status = data.withUnsafeBytes {
+                    CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
+                                                  offsetIntoDestination: offset, dataLength: data.count)
+                }
+                XCTAssertEqual(status, noErr)
+            }
+            return try XCTUnwrap(PortableStream.encodedBytes(block))
+        }
+        let head = Data(repeating: 9, count: 1024)
+        let tail = Data(repeating: 7, count: 4096)
+        let contiguous = try extract([head + tail])
+        let fragmented = try extract([head, tail])
+        XCTAssertEqual(contiguous, head + tail)
+        XCTAssertEqual(fragmented, contiguous)
+    }
+
     func testAndroidEncoderProducesAVCCKeyframeWithoutScreenCapture() async throws {
         try await checkPortableKeyframe(hevc: false)
     }

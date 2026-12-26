@@ -281,6 +281,26 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard type == .screen, let buffer = sample.imageBuffer else { return }
         encode(buffer, timestamp: sample.presentationTimeStamp, duration: sample.duration)
     }
+    // VideoToolbox owns the compressed memory. Retain its block until framing
+    // completes, and flatten only when the sample has discontiguous storage.
+    static func encodedBytes(_ block: CMBlockBuffer) -> Data? {
+        let count = block.dataLength
+        guard count > 0 else { return nil }
+        var pointer: UnsafeMutablePointer<Int8>?
+        var contiguous = 0
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+                                       totalLengthOut: nil, dataPointerOut: &pointer) == noErr,
+           contiguous == count, let pointer {
+            return Data(bytesNoCopy: pointer, count: count, deallocator: .custom { [block] _, _ in
+                withExtendedLifetime(block) {}
+            })
+        }
+        var bytes = Data(count: count)
+        let status = bytes.withUnsafeMutableBytes {
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count, destination: $0.baseAddress!)
+        }
+        return status == noErr ? bytes : nil
+    }
     func encode(_ buffer: CVPixelBuffer, timestamp: CMTime, duration: CMTime) {
         guard let encoder else { return }
         let props = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame:true] as CFDictionary : nil
@@ -305,8 +325,7 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             let vps = hevc ? parameter(0) : nil
             guard (!hevc || vps != nil), let sps = parameter(hevc ? 1 : 0), let pps = parameter(hevc ? 2 : 1), (1...3_900_000).contains(block.dataLength) else { self.keyframe(); return }
-            var bytes = Data(count:block.dataLength)
-            guard bytes.withUnsafeMutableBytes({ CMBlockBufferCopyDataBytes(block, atOffset:0, dataLength:block.dataLength, destination:$0.baseAddress!) }) == noErr else { self.keyframe(); return }
+            guard let bytes = Self.encodedBytes(block) else { self.keyframe(); return }
             self.deliver(.video(VideoFrame(bytes:bytes,sps:sps,pps:pps,width:self.width,height:self.height,vps:vps)))
         }
         if result != noErr { forceKey = true }
@@ -355,11 +374,15 @@ extension PortableCapture {
                 return
             }
             // Serialize media on its producer queue. The main actor owns permission and session decisions.
+            let heldSlot = message != nil
             let encoded = message.flatMap { try? EncodedMedia($0) }
+            // Keep the source block and NAL scan off the main actor.
+            let key: Bool
+            if case .video(let frame) = message { key = frame.isKeyframe } else { key = false }
             DispatchQueue.main.async {
-                defer { if message != nil { slots.signal() } }
+                defer { if heldSlot { slots.signal() } }
                 guard let self, self.generation == token, let channel else { return }
-                guard valid(), self.nativeEnabled, !audio || self.soundAllowed, let message, let encoded else {
+                guard valid(), self.nativeEnabled, !audio || self.soundAllowed, let encoded else {
                     self.stopStream()
                     channel.send(.operationError("Streaming stopped. Check the Mac display and permissions.", context:.init(.desktop)))
                     return
@@ -367,9 +390,9 @@ extension PortableCapture {
                 let destination = media() ?? channel
                 let udp = self.datagrams.flatMap { $0.active ? $0 : nil }
                 let congested = udp?.backlogged ?? destination.mediaBacklogged(kbps: self.quality.currentKbps)
-                if case .video(let frame) = message {
+                if isVideo {
                     self.observe(backlog: congested, now: ProcessInfo.processInfo.systemUptime)
-                    switch self.videoGate.action(backlogged: congested, key: frame.isKeyframe,
+                    switch self.videoGate.action(backlogged: congested, key: key,
                                                  now: ProcessInfo.processInfo.systemUptime) {
                     case .request: self.live?.keyframe(); return
                     case .drop: return

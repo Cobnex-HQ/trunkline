@@ -52,3 +52,20 @@ A separate iPhone simulator check held local discovery open for five seconds and
 For Mac playback, the optional arguments to `Scripts/Checks/test-mac-playback.sh` are frame rate (60, 90 or 120) and duration in seconds (30, 60 or 120). With no arguments it runs the original 60 FPS, 30-second check.
 
 The 120 FPS, 30-second Mac run measured 3,600 of 3,600 submitted frames, zero dropped or rejected, and 1,500 silent Opus packets. The peak queued audio was 2,880 samples per channel (60 ms at 48 kHz), and the queue drained. These are renderer metrics, not physical display scanout or audible lip-sync measurements.
+
+## Video packet allocation
+
+The Android UDP receiver now retains each decrypted fragment until assembly. This avoids allocating and copying a second payload array per fragment. The decoder input path and the 8 ms queue wait are unchanged. The Mac host retains contiguous VideoToolbox memory until it has framed the packet, copies fragmented storage when necessary, and writes the wire length into the same allocation as the video.
+
+A separate Android experiment passed a slice of the network packet to the decoder. It was removed after emulator testing. A local JVM microbenchmark compared the retained parser and the experimental parser. Each iteration cloned one H.264 packet to model the socket read, parsed it, and copied the payload into a reusable direct byte buffer. Each round processed 128 MiB. The table shows medians of three measured rounds after two warm-up rounds, using the JVM thread allocation counter and a 256 MiB heap.
+
+| NAL size | Retained bytes allocated per frame | Experimental bytes allocated per frame | Retained time per frame | Experimental time per frame |
+| --- | ---: | ---: | ---: | ---: |
+| 16 KiB | 32,960 | 16,552 | 2.55 µs | 1.83 µs |
+| 128 KiB | 262,336 | 131,240 | 17.29 µs | 12.64 µs |
+
+These measurements exclude decryption, hardware decoding, display composition and network time. Both builds produced the same byte counts and sampled payload checksums. The reduced allocations did not translate to consistently higher throughput on Android.
+
+In the 720p emulator replay, the experimental decoder path averaged 36.2 FPS versus 42.8 FPS for the previous build. With a 25-second initial warm-up and the experimental build running first and last, the results were 39.0 and 51.5 FPS versus 50.5 and 51.3 FPS for the previous build. The experimental decoder change was therefore dropped. This replay used the local TLS fixture. It does not measure the Mac host or UDP improvements.
+
+An isolated Swift release-mode benchmark compared the H.264 framing code with the same payload and parameter sets and verified byte-for-byte equality. The benchmark alternated the order of the two implementations, processing 128 MiB per implementation per round. After one warm-up round, the median of six rounds fell from 0.99 to 0.65 µs for 16 KiB and from 7.87 to 2.68 µs for 128 KiB. This excludes screen capture and VideoToolbox encoding.

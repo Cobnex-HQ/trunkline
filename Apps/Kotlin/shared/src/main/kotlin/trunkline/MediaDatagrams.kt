@@ -47,10 +47,12 @@ internal class DatagramFrames(private val refresh: () -> Unit) {
         if (track.parts.isEmpty()) return null
         require(count == track.parts.size)
         if (track.parts[index] != null) return null
-        track.parts[index] = bytes.copyOfRange(12, bytes.size)
+        // Each decryption returns a unique array. Keep it until assembly so
+        // fragmented frames do not allocate an extra copy per datagram.
+        track.parts[index] = bytes
         if (++track.received != count) return null
-        val body = ByteArray((count - 1) * 1160 + track.parts.last()!!.size)
-        track.parts.forEachIndexed { i, part -> part!!.copyInto(body, i * 1160) }
+        val body = ByteArray((count - 1) * 1160 + track.parts.last()!!.size - 12)
+        track.parts.forEachIndexed { i, part -> part!!.copyInto(body, i * 1160, startIndex = 12) }
         track.parts = emptyArray()
         val frame = Media.parse(body)
         if (!picture) return frame as Sound
