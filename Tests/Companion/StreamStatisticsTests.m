@@ -24,6 +24,38 @@ extern CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t 
 @interface StreamStatisticsTests : XCTestCase
 @end
 @implementation StreamStatisticsTests
+- (void)testAnnexBDelimitersAtVectorBoundariesAndShortTails {
+    for (size_t width = 3; width <= 4; width++) {
+        for (size_t payload = 1; payload <= 96; payload++) {
+            // Include escaped zero runs and isolated 01 bytes in the payload.
+            const uint8_t pattern[] = {0x65, 0, 0, 3, 1, 1, 0x42};
+            size_t size = 4 + payload + width + 1;
+            uint8_t *input = calloc(1, size);
+            input[3] = 1;
+            for (size_t j = 0; j < payload; j++) input[4+j] = pattern[j % sizeof(pattern)];
+            input[3+payload] = 0x55;
+            input[size-2] = 1;
+            input[size-1] = 0x41;
+            uint8_t expected[105] = {0};
+            expected[3] = (uint8_t)payload;
+            memcpy(expected+4, input+4, payload);
+            expected[7+payload] = 1;
+            expected[8+payload] = 0x41;
+            CMBlockBufferRef source = NULL;
+            XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(NULL,input,size,kCFAllocatorMalloc,NULL,0,size,0,&source),noErr);
+            CMBlockBufferRef output = TrunklineConvertAnnexB(source,input,size);
+            CFRelease(source);
+            XCTAssertTrue(output != NULL);
+            if (!output) return;
+            uint8_t actual[105] = {0};
+            XCTAssertEqual(CMBlockBufferGetDataLength(output),payload+9);
+            XCTAssertEqual(CMBlockBufferCopyDataBytes(output,0,payload+9,actual),noErr);
+            XCTAssertEqual(memcmp(expected,actual,payload+9),0);
+            CFRelease(output);
+        }
+    }
+}
+
 - (void)testMixedAndFourByteAnnexBFrames {
     uint8_t four[] = {0,0,0,1,0x65,42,0,0,0,1,0x41};
     uint8_t mixed[] = {0,0,1,0x65,42,0,0,0,1,0x41};

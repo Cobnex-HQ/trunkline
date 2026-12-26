@@ -1,4 +1,5 @@
 #import "MacDesktopEngine.h"
+#include "TrunklineAnnexB.h"
 #import "HttpManager.h"
 #import "PairManager.h"
 #import "CryptoManager.h"
@@ -234,54 +235,75 @@ static void audioDecode(char *data, int length) { @autoreleasepool { [active aud
 - (int)submit:(PDECODE_UNIT)unit {
     if (self.cancelled || !unit || unit->fullLength <= 0 || unit->fullLength > 8*1024*1024) return DR_NEED_IDR;
     [self recordFrame:unit->frameNumber time:CACurrentMediaTime()];
-    NSMutableData *annex = [NSMutableData dataWithCapacity:unit->fullLength];
-    for (PLENTRY part = unit->bufferList; part; part = part->next) {
-        if (part->length <= 0 || annex.length + part->length > (NSUInteger)unit->fullLength) return DR_NEED_IDR;
-        [annex appendBytes:part->data length:part->length];
-    }
-    const uint8_t *bytes = annex.bytes;
-    NSMutableData *frame = [NSMutableData new];
-    NSUInteger start = NSNotFound;
-    BOOL keyframe = NO;
-    for (NSUInteger i = 0; i <= annex.length; ) {
-        NSUInteger prefix = 0;
-        if (i + 3 <= annex.length && bytes[i] == 0 && bytes[i+1] == 0) {
-            if (bytes[i+2] == 1) prefix = 3;
-            else if (i+4 <= annex.length && bytes[i+2] == 0 && bytes[i+3] == 1) prefix = 4;
+    // A single entry is already contiguous and stays valid until submit returns.
+    // Join only split input, including delimiters that span two entries.
+    PLENTRY first = unit->bufferList;
+    if (!first || !first->data || first->length <= 0) return DR_NEED_IDR;
+    const uint8_t *bytes = (const uint8_t *)first->data;
+    size_t total = (size_t)unit->fullLength;
+    __attribute__((objc_precise_lifetime)) NSMutableData *joined = nil;
+    if (first->next) {
+        joined = [NSMutableData dataWithCapacity:total];
+        for (PLENTRY part = first; part; part = part->next) {
+            if (!part->data || part->length <= 0 || (size_t)part->length > total - joined.length) return DR_NEED_IDR;
+            [joined appendBytes:part->data length:part->length];
         }
-        if (prefix || i == annex.length) {
-            if (start != NSNotFound && i > start) {
-                NSData *nal = [annex subdataWithRange:NSMakeRange(start, i-start)];
-                int type = bytes[start] & 31;
-                if (type == 7) { if (![_sps isEqual:nal]) { _sps = nal; if (_format) { CFRelease(_format); _format = NULL; } } }
-                else if (type == 8) { if (![_pps isEqual:nal]) { _pps = nal; if (_format) { CFRelease(_format); _format = NULL; } } }
-                else {
-                    keyframe |= type == 5;
-                    uint32_t length = htonl((uint32_t)nal.length);
-                    [frame appendBytes:&length length:4]; [frame appendData:nal];
-                }
+        if (joined.length != total) return DR_NEED_IDR;
+        bytes = joined.bytes;
+    } else if ((size_t)first->length != total) return DR_NEED_IDR;
+    if (total < 4) return DR_NEED_IDR;
+
+    // Each nonempty NAL needs at least three prefix bytes and one payload
+    // byte. Converting a three-byte prefix grows it by at most one byte.
+    const size_t capacity = total + total / 4;
+    uint8_t *frame = malloc(capacity);
+    if (!frame) return DR_NEED_IDR;
+    size_t length = 0;
+    BOOL keyframe = NO;
+    const uint8_t *end = bytes + total;
+    const uint8_t *one = TrunklineAnnexBOne(bytes + 2, end);
+    while (one) {
+        const uint8_t *start = one + 1;
+        one = end - start >= 3 ? TrunklineAnnexBOne(start + 2, end) : NULL;
+        const uint8_t *limit = end;
+        if (one) limit = one - ((one - start >= 3 && one[-3] == 0) ? 3 : 2);
+        size_t size = (size_t)(limit - start);
+        if (!size) continue;
+        int type = start[0] & 31;
+        if (type == 7 || type == 8) {
+            NSData *saved = type == 7 ? _sps : _pps;
+            if (saved.length != size || memcmp(saved.bytes, start, size)) {
+                NSData *parameter = [NSData dataWithBytes:start length:size];
+                if (type == 7) _sps = parameter;
+                else _pps = parameter;
+                if (_format) { CFRelease(_format); _format = NULL; }
             }
-            if (i == annex.length) break;
-            start = i + prefix; i = start;
-        } else i++;
+        } else {
+            if (size + 4 > capacity - length) { free(frame); return DR_NEED_IDR; }
+            keyframe |= type == 5;
+            uint32_t prefix = htonl((uint32_t)size);
+            memcpy(frame + length, &prefix, 4);
+            memcpy(frame + length + 4, start, size);
+            length += size + 4;
+        }
     }
     if (!_format && _sps.length && _pps.length) {
         const uint8_t *sets[] = {_sps.bytes, _pps.bytes};
         size_t sizes[] = {_sps.length, _pps.length};
-        if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &_format)) return DR_NEED_IDR;
+        if (CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, sizes, 4, &_format)) { free(frame); return DR_NEED_IDR; }
         _waitingForKeyframe = YES;
     }
     AVSampleBufferVideoRenderer *renderer = self.displayLayer.sampleBufferRenderer;
     if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed || !renderer.readyForMoreMediaData) {
         [renderer flush]; _waitingForKeyframe = YES;
     }
-    if (!_format || !frame.length || (_waitingForKeyframe && !keyframe)) return DR_NEED_IDR;
+    if (!_format || !length || (_waitingForKeyframe && !keyframe)) { free(frame); return DR_NEED_IDR; }
     CMBlockBufferRef block = NULL;
     CMSampleBufferRef sample = NULL;
-    OSStatus status = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, frame.length, NULL, NULL, 0, frame.length, 0, &block);
-    if (!status) status = CMBlockBufferReplaceDataBytes(frame.bytes, block, 0, frame.length);
-    size_t length = frame.length;
-    if (!status) status = CMSampleBufferCreateReady(NULL, block, _format, 1, 0, NULL, 1, &length, &sample);
+    // CoreMedia owns the converted bytes after a successful handoff.
+    OSStatus status = CMBlockBufferCreateWithMemoryBlock(NULL, frame, capacity, kCFAllocatorMalloc, NULL, 0, length, 0, &block);
+    if (status != noErr) { free(frame); return DR_NEED_IDR; }
+    status = CMSampleBufferCreateReady(NULL, block, _format, 1, 0, NULL, 1, &length, &sample);
     if (!status) {
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
         CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0), kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);

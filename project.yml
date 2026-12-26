@@ -169,6 +169,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Apps/iOS/Features/Desktop/Engine/Elephant-Bridging-Header.h
         SWIFT_OBJC_INTERFACE_HEADER_NAME: Moonlight-Swift.h
         HEADER_SEARCH_PATHS:
+        - $(SRCROOT)/Engines/Client
         - $(inherited)
         - $(SRCROOT)/Vendor/MoonlightSource/Limelight/**
         - $(SRCROOT)/Packages/Transport/iOS
@@ -275,6 +276,7 @@ targets:
         CLANG_ENABLE_MODULES: true
         GCC_PREFIX_HEADER: Engines/MacClient/MacClientPrefix.pch
         HEADER_SEARCH_PATHS:
+        - $(SRCROOT)/Engines/Client
         - $(SRCROOT)/Apps/macOS/Features/Terminal
         - $(SRCROOT)/Engines/MacClient
         - $(SRCROOT)/Vendor/MoonlightSource/Limelight/**

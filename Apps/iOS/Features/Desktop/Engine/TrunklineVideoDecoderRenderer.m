@@ -10,6 +10,7 @@
 //
 
 #import "VideoDecoderRenderer.h"
+#include "TrunklineAnnexB.h"
 #import "Moonlight-Swift.h"
 #import "StreamView.h"
 #import "TrunklineExternalVideo.h"
@@ -154,10 +155,9 @@ CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t *bytes,
     BOOL inPlace = YES;
     const uint8_t *cursor = bytes + 2, *end = bytes + length;
     while (cursor < end) {
-        const uint8_t *one = memchr(cursor, 1, end - cursor);
+        const uint8_t *one = TrunklineAnnexBOne(cursor, end);
         if (!one) break;
         cursor = one + 1;
-        if (one[-1] || one[-2]) continue;
         if (count == 256 || cursor == end) return NULL;
         BOOL four = one - bytes >= 3 && one[-3] == 0;
         size_t start = (size_t)(one - bytes) - (four ? 3 : 2);

@@ -100,6 +100,14 @@ static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags 
     MacDesktopEngine *engine = [MacDesktopEngine new];
     DECODE_UNIT unit = {0};
     XCTAssertEqual([engine submit:&unit], DR_NEED_IDR);
+    LENTRY missing = {.length = 4};
+    unit.bufferList = &missing;
+    unit.fullLength = 4;
+    XCTAssertEqual([engine submit:&unit], DR_NEED_IDR);
+    uint8_t truncated[] = {0,0,1};
+    missing.data = (char *)truncated;
+    missing.length = 3;
+    XCTAssertEqual([engine submit:&unit], DR_NEED_IDR);
     unit.fullLength = 9*1024*1024;
     XCTAssertEqual([engine submit:&unit], DR_NEED_IDR);
 }
@@ -123,6 +131,12 @@ static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags 
     MacDesktopEngine *engine = [MacDesktopEngine new];
     LENTRY entry = {.data = annex.mutableBytes, .length = (int)annex.length, .bufferType = BUFFER_TYPE_PICDATA};
     DECODE_UNIT unit = {.fullLength = (int)annex.length, .bufferList = &entry, .frameType = FRAME_TYPE_IDR};
+    XCTAssertEqual([engine submit:&unit],DR_OK);
+    // Split the first Annex B delimiter across network entries.
+    LENTRY tail = {.data = entry.data + 2, .length = entry.length - 2, .bufferType = BUFFER_TYPE_PICDATA};
+    entry.length = 2;
+    entry.next = &tail;
+    unit.frameNumber++;
     XCTAssertEqual([engine submit:&unit],DR_OK);
     XCTestExpectation *ready = [[XCTNSPredicateExpectation alloc] initWithPredicate:[NSPredicate predicateWithBlock:^BOOL(id object, NSDictionary *bindings) {
         return engine.displayLayer.readyForDisplay;

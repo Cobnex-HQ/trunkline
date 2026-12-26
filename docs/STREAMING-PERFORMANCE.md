@@ -81,3 +81,22 @@ The Mac reuses a plaintext buffer within each frame while CryptoKit seals each f
 | 128 KiB | 161.23 µs | 141.91 µs |
 
 The receiver replay used 600 synthetic H.264 packets, each split into two fragments, with a keyframe every 60 frames. Both receivers delivered all 600 in order with no recovery requests. In a second run, the last fragment of frame 30 in each zero-indexed group of 60 arrived just after the first fragment of frame 31. No packets were lost. The prior receiver delivered 300 frames and requested ten keyframes. The updated receiver delivered all 600 and requested none. This test uses a fixed keyframe schedule and counts frames passed to the decoder, not rendered FPS. It covers overlapping fragments, not arbitrary reordering or loss. An incomplete reference when the newer delta completes still triggers recovery.
+
+## Apple video parsing
+
+The iPhone, iPad and Mac viewers share an Annex B delimiter scanner. On ARM64 it tests 16 possible delimiter positions at a time. Short tails and other architectures use a scalar search. The Mac H.264 viewer reads contiguous input directly, joins split network entries as needed, and hands the converted buffer to CoreMedia without another full-frame copy.
+
+On an Apple Silicon Mac, six passes over a 15,132,495-byte 1280×720 H.264 fixture took a median of 14.21 ms with the previous iOS scanner and 4.28 ms with the shared scanner. The benchmark alternated order and used six timed samples per implementation after warm-up. A separate release-mode comparison ran the old and updated iOS CoreMedia conversion functions on all 1,800 access units. All converted bytes matched. Median CPU time for the entire fixture, including input buffer creation and release, fell from 4.11 ms to 2.55 ms. These timings cover parsing and conversion on a Mac. They do not predict phone FPS or input latency.
+
+The Mac renderer also processed 3,600 synthetic frames at 120 FPS and 1,500 silent Opus packets in 30 seconds with zero reported frame drops or rejections. This matches the prior local playback result.
+
+Run the following from the repository root. The first check exercises 100,000 randomized buffers with varying offsets. The second takes an Annex B stream, checks every detected delimiter against the previous scanner, and prints CPU timings.
+
+```sh
+mkdir -p .build
+clang -O2 -g -fsanitize=address,undefined Tests/Native/AnnexBCheck.c -o .build/annex-check
+.build/annex-check
+clang -O3 Tests/Native/AnnexBCheck.c -o .build/annex-bench
+.build/annex-bench /path/to/fixture.h264
+bash Scripts/Checks/test-mac-playback.sh 120 30
+```
