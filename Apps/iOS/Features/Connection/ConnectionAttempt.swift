@@ -95,11 +95,18 @@ final class ConnectionAttempt {
         cancel()
     }
 
-    func rejectCurrent(_ message: String, cause: ConnectionFailureCause) {
+    func rejectCurrent(_ message: String, cause: ConnectionFailureCause, resuming: Bool = false) {
         guard let id = authenticating, let candidate = channels.removeValue(forKey: id) else { return }
         authenticating = nil
         if candidate.route == .away { stopAway() }
         close(candidate.channel)
+        // A pinned local socket already reached the saved Mac. On resume, retry
+        // that address promptly if only Bonjour is outstanding. The next attempt
+        // restarts discovery. Keep ready alternatives and Away setup intact.
+        if resuming, candidate.route == .local, channels.isEmpty, awaySetup == nil {
+            discovery?.cancel()
+            discovery = nil
+        }
         recordFailure(Failure(message: message, cause: cause, route: candidate.route))
         authenticateNext()
     }

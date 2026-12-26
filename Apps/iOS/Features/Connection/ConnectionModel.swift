@@ -500,7 +500,7 @@ final class ConnectionModel: ObservableObject {
                 remote?.onLost = nil; remote = nil
                 channel = nil
                 phase = .connecting; connectionStatus = "Trying another route to your Mac…"
-                connectionAttempt.rejectCurrent(message, cause: cause)
+                connectionAttempt.rejectCurrent(message, cause: cause, resuming: resumeConnection?.authenticated == true && retryCount == 0)
                 return
             }
             transportFailed(message, cause: cause)

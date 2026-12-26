@@ -405,7 +405,12 @@ final class CompanionClientTests: XCTestCase {
                                     terminalBackgroundConnectionGrace: .milliseconds(80),
                                     deviceIdentity: { _ in DeviceClaim(name: "Fixture device") }, makeChannel: { _ in
             SecureChannel(connection: NWConnection(host: "127.0.0.1", port: port, using: .tcp))
-        })
+        }, resolveLocalMac: { _ in
+            // A previously authenticated, reachable Mac may drop a resume handshake
+            // while Bonjour is still searching. That search must not block the retry.
+            try? await Task.sleep(for: .seconds(5))
+            return nil
+        }, loadAwayTicket: { _ in nil })
         defer { model.disconnect() }
         model.pairingText = try PairingDetails(host: "127.0.0.1", port: port.rawValue, fingerprint: String(repeating: "e", count: 64)).link
         model.passcode = "fixture-passcode"
