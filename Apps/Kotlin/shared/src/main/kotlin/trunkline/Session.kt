@@ -165,6 +165,42 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
     @Volatile private var transport: SSLSocket? = null
     @Volatile private var mediaSocket: SSLSocket? = null
     @Volatile private var mediaChannel: Channel? = null
+    @Volatile private var datagrams: MediaDatagrams? = null
+    val udpActive get() = datagrams?.active == true
+    private fun stopUDP() {
+        val old = datagrams
+        datagrams = null
+        old?.close()
+    }
+
+    fun openStream(frame: JsonObject, udp: Boolean) {
+        try {
+            writer.execute {
+                stopUDP()
+                val peer = transport?.inetAddress
+                if (udp && peer != null && !closed) {
+                    val lane = runCatching {
+                        MediaDatagrams(peer,
+                            { id, token -> enqueue(message("confirmDatagrams", "id" to id, "challenge" to token)) },
+                            { enqueue(message("requestKeyframe")) },
+                            { source, media ->
+                                if (!closed && channel != null && datagrams === source) view.media(media)
+                            },
+                            { id -> enqueue(message("disableDatagrams", "id" to id)) })
+                    }.getOrNull()
+                    if (lane != null) {
+                        datagrams = lane
+                        if (closed || channel == null) { stopUDP(); return@execute }
+                        frame.getAsJsonObject("openPortableStream").apply {
+                            addProperty("udpPort", lane.port)
+                            addProperty("udpID", lane.id.toString())
+                        }
+                    }
+                }
+                send(frame)
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { }
+    }
     val isolated get() = mediaChannel != null
     private fun openMedia(pair:Pairing, ticket:UUID) {
         val lane = try {
@@ -252,6 +288,15 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
                             continue
                         }
                         val frame = packet as JsonObject
+                        if (frame.has("datagramKey")) {
+                            val offer = frame.getAsJsonObject("datagramKey")
+                            val lane = datagrams
+                            if (lane != null && offer["id"].asString.equals(lane.id.toString(), true)) {
+                                val encoded = offer["key"].asString
+                                if (encoded.length == 44) lane.start(java.util.Base64.getDecoder().decode(encoded))
+                            }
+                            continue
+                        }
                         if(frame.has("mediaTicket")) {
                             if(negotiate.compareAndSet(true,false)) {
                                 val token=runCatching { UUID.fromString(frame.getAsJsonObject("mediaTicket")["token"].asString) }.getOrNull()
@@ -304,6 +349,7 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
             } catch (_: Exception) {
                 reason = "Connection closed. Check sharing and local network access."
             } finally {
+                stopUDP()
                 transport = null
                 channel = null
                 runCatching { mediaSocket?.close() }
@@ -326,10 +372,14 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
         if (x in 0.0..1.0 && y in 0.0..1.0) enqueue(message("desktopClick", "x" to x, "y" to y))
     }
     private fun enqueue(value: JsonObject) {
-        try { writer.execute { send(value) } } catch (_: java.util.concurrent.RejectedExecutionException) { }
+        try { writer.execute {
+            if (value.has("stopStream")) stopUDP()
+            send(value)
+        } } catch (_: java.util.concurrent.RejectedExecutionException) { }
     }
     override fun close() {
         closed = true
+        stopUDP()
         writer.shutdownNow()
         val active = transport
         kotlin.concurrent.thread(isDaemon = true) {

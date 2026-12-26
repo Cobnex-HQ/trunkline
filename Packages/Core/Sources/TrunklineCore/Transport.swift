@@ -5,7 +5,7 @@ import LocalAuthentication
 
 /// Only media can be pre-framed by an encoder queue for delivery after permission checks.
 public struct EncodedMedia: Sendable {
-    fileprivate let packet: Data
+    public let packet: Data
     public init(_ message: WireMessage) throws {
         switch message {
         case .video, .audio, .opusAudio: packet = try PacketCodec.encode(message)

@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import ScreenCaptureKit
 
 // Once a reference frame is discarded, resume only on a decodable IDR.
@@ -36,6 +37,18 @@ final class PortableCapture {
         }
     }
     private var live: PortableStream?
+    private(set) var datagrams: MediaDatagrams?
+    func startDatagrams(host: NWEndpoint.Host, port: UInt16, id: UUID, channel: SecureChannel) {
+        guard live != nil, let port = NWEndpoint.Port(rawValue: port) else { return }
+        let lane = MediaDatagrams(host: host, port: port, id: id)
+        datagrams = lane
+        lane.onChange = { [weak self, weak lane] in
+            guard let self, self.datagrams === lane else { return }
+            self.requestKeyframe()
+        }
+        channel.send(.datagramKey(id: id, key: lane.keyData))
+        lane.start()
+    }
     private var start: Task<Void,Never>?
     private var drag: CGPoint?
     private var generation: UUID?
@@ -53,7 +66,7 @@ final class PortableCapture {
         var result = ["portableDesktopV1"]
         if input { result.append("portableClickV1") }
         if nativeEnabled {
-            result += ["androidStreamV1","mediaChannelV1","opus20V1","fastFramesV1"]
+            result += ["androidStreamV1","mediaChannelV1","opus20V1","fastFramesV1","udpMediaV1"]
             result.append("hevcV1")
             if fullInput { result.append("androidInputV1") }
             if soundAllowed { result.append("androidAudioV1") }
@@ -352,7 +365,8 @@ extension PortableCapture {
                     return
                 }
                 let destination = media() ?? channel
-                let congested = destination.mediaBacklogged(kbps: self.quality.currentKbps)
+                let udp = self.datagrams.flatMap { $0.active ? $0 : nil }
+                let congested = udp?.backlogged ?? destination.mediaBacklogged(kbps: self.quality.currentKbps)
                 if case .video(let frame) = message {
                     self.observe(backlog: congested, now: ProcessInfo.processInfo.systemUptime)
                     switch self.videoGate.action(backlogged: congested, key: frame.isKeyframe,
@@ -362,7 +376,8 @@ extension PortableCapture {
                     case .send: break
                     }
                 } else if congested { return }
-                destination.sendMedia(encoded)
+                if let udp { udp.send(encoded, video: isVideo) }
+                else { destination.sendMedia(encoded) }
             }
         }
         live = stream
@@ -378,6 +393,9 @@ extension PortableCapture {
     }
     func stopStream() {
         releaseDrag()
+        datagrams?.onChange = nil
+        datagrams?.stop()
+        datagrams = nil
         generation = nil
         start?.cancel()
         start = nil

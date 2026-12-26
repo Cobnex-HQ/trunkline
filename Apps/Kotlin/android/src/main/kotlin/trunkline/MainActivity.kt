@@ -161,6 +161,7 @@ class MainActivity : AppCompatActivity(), Viewer {
     }
     private var preferOpus=true
     private var highRefresh=false
+    private var preferUDP=false
     private var audio=false
     private var profile="balanced"
     private var path=""
@@ -658,8 +659,8 @@ class MainActivity : AppCompatActivity(), Viewer {
                     if(Build.VERSION.SDK_INT>=30) runCatching {
                         holder.surface.setFrameRate(fps.toFloat(),Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
                     }
-                    send("openPortableStream","profile" to profile,"tablet" to tablet,"audio" to audio,
-                        "fps" to fps,"opus" to opus,"hevc" to hevc)
+                    session.openStream(message("openPortableStream","profile" to profile,"tablet" to tablet,"audio" to audio,
+                        "fps" to fps,"opus" to opus,"hevc" to hevc), preferUDP && "udpMediaV1" in flags)
                     handler.postDelayed({
                         if(video===surface && player?.shown!=true) recover("No frames received. Showing preview.")
                     },8500)
@@ -705,9 +706,15 @@ class MainActivity : AppCompatActivity(), Viewer {
                 workspace()
             })
         }
+        if(native && "udpMediaV1" in flags) {
+            actions.add((if(preferUDP) "Use TLS" else "Try encrypted UDP") to {
+                preferUDP=!preferUDP
+                workspace()
+            })
+        }
         if(native) actions.add("Stream statistics" to {
             val current=player
-            val path=if(client?.isolated==true) "Dedicated TLS" else "Shared TLS"
+            val path=if(client?.udpActive==true) "Encrypted UDP" else if(client?.isolated==true) "Dedicated TLS" else "Shared TLS"
             val resolution=size?.let { "${it.first} × ${it.second}" } ?: "Waiting for video"
             dialog().setTitle("Stream statistics")
                 .setMessage("$resolution\n$path\n${current?.videoCodec} · ${current?.audioCodec}\n${current?.fps ?: 0} rendered fps\n${current?.decodeMs ?: 0} ms last decode\n$latency ms round trip\n${current?.recoveries ?: 0} queue recoveries")

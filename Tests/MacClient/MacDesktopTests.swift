@@ -1,11 +1,59 @@
 import XCTest
 import AppKit
+import Network
 import VideoToolbox
 import TrunklineCore
 @testable import TrunklineHost
 
 @MainActor
 final class MacDesktopTests: XCTestCase {
+    func testKotlinUDPPlayback() async throws {
+        guard let path = ProcessInfo.processInfo.environment["TRUNKLINE_UDP_FIXTURE"] else {
+            throw XCTSkip("Run Scripts/Checks/test-udp-playback.sh for Kotlin interoperability")
+        }
+        let directory = URL(fileURLWithPath: path)
+        func read(_ file: String) async throws -> String {
+            let url = directory.appendingPathComponent(file)
+            for _ in 0..<200 {
+                if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty { return text }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw PeerError.timeout
+        }
+        enum PeerError: Error { case timeout }
+        let peer = try await read("peer").split(separator: " ")
+        XCTAssertEqual(peer.count, 2)
+        let id = try XCTUnwrap(UUID(uuidString: String(peer[0])))
+        let port = try XCTUnwrap(UInt16(peer[1]))
+        let lane = MediaDatagrams(host: "127.0.0.1", port: try XCTUnwrap(.init(rawValue: port)), id: id)
+        defer { lane.stop() }
+        try lane.keyData.base64EncodedData().write(to: directory.appendingPathComponent("key"), options: .atomic)
+        lane.start()
+        let proof = try await read("challenge")
+        let token = try XCTUnwrap(UUID(uuidString: proof))
+        lane.confirm(UUID(), token)
+        lane.confirm(id, UUID())
+        XCTAssertFalse(lane.active)
+        lane.confirm(id, token)
+        XCTAssertTrue(lane.active)
+        let bytes = Data([0,0,11,184,101]) + Data(repeating: 11, count: 2999)
+        let video = try EncodedMedia(.video(.init(bytes: bytes, sps: Data([103]), pps: Data([104]), width: 1280, height: 720)))
+        let audio = try EncodedMedia(.opusAudio(Data([252,255,254])))
+        for frame in 1...60 {
+            lane.send(video, video: true)
+            if frame % 6 != 0 { lane.send(audio, video: false) }
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let result = try await read("done")
+        XCTAssertEqual(result, "60 50")
+        // Three unanswered probes plus the next one-second timer tick.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while lane.active, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(lane.active, "Missing probe replies must restore TLS")
+    }
+
     func testBackpressureRequiresFreshReferenceAndLimitsRequests() {
         var gate = PortableVideoGate()
         XCTAssertEqual(gate.action(backlogged: true, key: false, now: 1), .request)

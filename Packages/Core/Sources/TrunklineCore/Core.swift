@@ -77,7 +77,10 @@ public enum WireMessage: Codable, Equatable, Sendable {
     case requestMediaChannel
     case mediaTicket(token: UUID)
     case attachMedia(token: UUID)
-    case openPortableStream(profile: StreamProfile, tablet: Bool, audio: Bool, opus: Bool? = nil, fps: Int? = nil, hevc: Bool? = nil)
+    case openPortableStream(profile: StreamProfile, tablet: Bool, audio: Bool, opus: Bool? = nil, fps: Int? = nil, hevc: Bool? = nil, udpPort: UInt16? = nil, udpID: UUID? = nil)
+    case datagramKey(id: UUID, key: Data)
+    case confirmDatagrams(id: UUID, challenge: UUID)
+    case disableDatagrams(id: UUID)
     case opusAudio(Data)
     case startStream(profile: StreamProfile)
     case video(VideoFrame)

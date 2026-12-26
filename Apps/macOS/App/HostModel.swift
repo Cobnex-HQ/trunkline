@@ -431,7 +431,13 @@ final class HostModel: ObservableObject {
                 let token = UUID()
                 self.mediaTicket = MediaTicket(owner: id, token: token, now: ProcessInfo.processInfo.systemUptime)
                 channel.send(.mediaTicket(token: token))
-            case let .openPortableStream(profile, tablet, audio, opus, fps, hevc):
+            case let .confirmDatagrams(session, challenge):
+                guard self.activeID == id else { return }
+                self.portableCapture.datagrams?.confirm(session, challenge)
+            case let .disableDatagrams(session):
+                guard self.activeID == id, self.portableCapture.datagrams?.id == session else { return }
+                self.portableCapture.datagrams?.stop()
+            case let .openPortableStream(profile, tablet, audio, opus, fps, hevc, udpPort, udpID):
                 guard self.sunshine.desktopEnabled, self.portableCapture.nativeEnabled,
                       let display = tablet ? self.sunshine.tabletDisplayID.flatMap(UInt32.init) : CGMainDisplayID() else {
                     channel.send(.operationError("Enable Android streaming or create the tablet display first.", context:.init(.desktop)))
@@ -442,6 +448,9 @@ final class HostModel: ObservableObject {
                     opus: opus == true, fps: fps, hevc: hevc == true, channel:channel, media: { [weak self] in self?.mediaPeer }) { [weak self] in
                     guard let self, self.activeID == id, self.sunshine.desktopEnabled else { return false }
                     return tablet ? self.sunshine.tabletDisplayID == String(display) : CGMainDisplayID() == display
+                }
+                if let udpPort, udpPort >= 1024, let udpID, case let .hostPort(host, _) = connection.endpoint {
+                    self.portableCapture.startDatagrams(host: host, port: udpPort, id: udpID, channel: channel)
                 }
             case .stopStream: self.portableCapture.stopStream()
             case .requestKeyframe: self.portableCapture.requestKeyframe()
