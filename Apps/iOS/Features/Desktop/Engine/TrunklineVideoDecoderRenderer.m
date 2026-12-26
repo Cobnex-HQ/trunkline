@@ -25,6 +25,51 @@
 extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
 
+#import "TrunklinePlayback.h"
+#import <malloc/malloc.h>
+#import <os/lock.h>
+
+// CoreMedia can release the last reference on any thread. Cache at most
+// six blocks of up to 1 MiB each, taking the smallest suitable block.
+static os_unfair_lock poolLock = OS_UNFAIR_LOCK_INIT;
+static void *blocks[6];
+
+void *TLFrameAllocate(size_t length) {
+    if (!length || length > INT_MAX) return NULL;
+    int best = -1;
+    os_unfair_lock_lock(&poolLock);
+    for (int i = 0; i < 6; ++i) {
+        if (blocks[i] && malloc_size(blocks[i]) >= length &&
+            (best < 0 || malloc_size(blocks[i]) < malloc_size(blocks[best]))) best = i;
+    }
+    void *block = best < 0 ? NULL : blocks[best];
+    if (best >= 0) blocks[best] = NULL;
+    os_unfair_lock_unlock(&poolLock);
+    return block ?: malloc(length);
+}
+
+static void recycleFrame(void *ref, void *block, size_t length) {
+    if (malloc_size(block) <= 1024 * 1024) {
+        os_unfair_lock_lock(&poolLock);
+        for (int i = 0; i < 6; ++i) {
+            if (!blocks[i]) {
+                blocks[i] = block;
+                block = NULL;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&poolLock);
+    }
+    free(block);
+}
+
+OSStatus TLWrapFrame(void *data, size_t length, CMBlockBufferRef *out) {
+    CMBlockBufferCustomBlockSource source = {0};
+    source.version = kCMBlockBufferCustomBlockSourceVersion;
+    source.FreeBlock = recycleFrame;
+    return CMBlockBufferCreateWithMemoryBlock(NULL, data, length, NULL, &source, 0, length, 0, out);
+}
+
 @implementation VideoDecoderRenderer {
     StreamView* _view;
     id<ConnectionCallbacks> _callbacks;
@@ -40,7 +85,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     CMVideoFormatDescriptionRef formatDesc;
     
     CADisplayLink* _displayLink;
-    BOOL framePacing;
+    BOOL framePacing, running, preparing;
+    dispatch_queue_t preparation;
+    int protection;
+    NSUInteger generation;
 }
 
 - (void)reinitializeDisplayLayer
@@ -66,11 +114,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     else {
         [_view.layer addSublayer:displayLayer];
     }
-    
-    if (formatDesc != nil) {
-        CFRelease(formatDesc);
-        formatDesc = nil;
-    }
+}
+
+- (void)dealloc {
+    if (formatDesc) CFRelease(formatDesc);
 }
 
 - (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing
@@ -81,6 +128,8 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
     framePacing = useFramePacing;
+    preparation = dispatch_queue_create("trunkline.video.prepare", dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
     
@@ -97,6 +146,19 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
 - (void)start
 {
+    @synchronized (self) {
+        running = YES;
+        NSUInteger token = ++generation;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @synchronized (self) {
+                if (self->running && self->generation == token) [self installLink];
+            }
+        });
+    }
+}
+
+- (void)installLink {
+    [_displayLink invalidate];
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
     if (@available(iOS 15.0, tvOS 15.0, *)) {
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
@@ -113,37 +175,51 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)displayLinkCallback:(CADisplayLink *)sender
 {
-    VIDEO_FRAME_HANDLE handle;
-    PDECODE_UNIT du;
-    
-    // Bound catch-up work per display tick so a burst cannot starve touch events.
-    const CFTimeInterval deadline = CACurrentMediaTime() + 0.003;
-    int remaining = 4;
-    while (remaining-- > 0 && LiPollNextVideoFrame(&handle, &du)) {
-        LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
-        
-        if (CACurrentMediaTime() >= deadline) break;
-        if (framePacing) {
-            // Calculate the actual display refresh rate
-            double displayRefreshRate = 1 / (_displayLink.targetTimestamp - _displayLink.timestamp);
-            
-            // Only pace frames if the display refresh rate is >= 90% of our stream frame rate.
-            // Battery saver, accessibility settings, or device thermals can cause the actual
-            // refresh rate of the display to drop below the physical maximum.
-            if (displayRefreshRate >= frameRate * 0.9f) {
-                // Keep one pending frame to smooth out gaps due to
-                // network jitter at the cost of 1 frame of latency
-                if (LiGetPendingVideoFrames() == 1) {
-                    break;
-                }
-            }
+    @synchronized (self) {
+        if (!running || preparing || sender != _displayLink) return;
+        if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            [self reinitializeDisplayLayer];
+            LiRequestIdrFrame();
         }
+        preparing = YES;
+        double interval = sender.targetTimestamp - sender.timestamp;
+        dispatch_async(preparation, ^{
+            @autoreleasepool {
+                [self prepareBatch:interval];
+            }
+            // FIFO after presentation, so a blocked UI cannot accumulate batches.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @synchronized (self) { self->preparing = NO; }
+            });
+        });
     }
 }
 
-- (void)stop
-{
-    [_displayLink invalidate];
+- (void)prepareBatch:(double)interval {
+    VIDEO_FRAME_HANDLE handle;
+    PDECODE_UNIT du;
+    int budget = TLFrameBudget(LiGetPendingVideoFrames(), framePacing, interval, frameRate, &protection);
+    double deadline = CACurrentMediaTime() + MIN(0.003, interval * 0.3);
+    while (budget-- > 0 && LiPollNextVideoFrame(&handle, &du)) {
+        int result;
+        @synchronized (parameterSetBuffers) { result = DrSubmitDecodeUnit(du); }
+        LiCompleteVideoFrame(handle, result);
+        if (CACurrentMediaTime() >= deadline) break;
+    }
+}
+
+- (void)stop {
+    @synchronized (self) {
+        running = NO;
+        ++generation;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self->_displayLink invalidate];
+            self->_displayLink = nil;
+        });
+    }
+    // Moonlight destroys its frame queue after stop returns. The worker
+    // never waits for the UI, including during a main-thread disconnect.
+    dispatch_sync(preparation, ^{});
 }
 
 #define NAL_LENGTH_PREFIX_SIZE 4
@@ -530,24 +606,11 @@ CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t *bytes,
         free(data);
         return DR_NEED_IDR;
     }
-    // Check for previous decoder errors before doing anything
-    if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
-        Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
-        
-        // Recreate the display layer. We are already on the main thread,
-        // so this is safe to do right here.
-        [self reinitializeDisplayLayer];
-        
-        // Request an IDR frame to initialize the new decoder
-        free(data);
-        return DR_NEED_IDR;
-    }
-    
     // Now we're decoding actual frame data here
     CMBlockBufferRef frameBlockBuffer;
     CMBlockBufferRef dataBlockBuffer;
     
-    status = CMBlockBufferCreateWithMemoryBlock(NULL, data, length, kCFAllocatorDefault, NULL, 0, length, 0, &dataBlockBuffer);
+    status = TLWrapFrame(data, length, &dataBlockBuffer);
     if (status != noErr) {
         Log(LOG_E, @"CMBlockBufferCreateWithMemoryBlock failed: %d", (int)status);
         free(data);
@@ -589,29 +652,34 @@ CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t *bytes,
             CFDictionarySetValue(flags, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
         }
     }
-    // Enqueue the next frame
-    [self->displayLayer enqueueSampleBuffer:sampleBuffer];
-    if ([[TrunklineExternalVideo shared] submit:sampleBuffer fromView:_view isKeyframe:du->frameType == FRAME_TYPE_IDR]) {
-        LiRequestIdrFrame();
-    }
-    
-    if (du->frameType == FRAME_TYPE_IDR) {
-        // Ensure the layer is visible now
-        self->displayLayer.hidden = NO;
-        
-        // Tell our parent VC to hide the progress indicator
-        [self->_callbacks videoContentShown];
-    }
-    
-    // Dereference the buffers
+    BOOL key = du->frameType == FRAME_TYPE_IDR;
+    NSUInteger token;
+    @synchronized (self) { token = generation; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized (self) {
+            if (self->running && token == self->generation) {
+                [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+                if ([[TrunklineExternalVideo shared] submit:sampleBuffer fromView:self->_view isKeyframe:key]) {
+                    LiRequestIdrFrame();
+                }
+                if (key) {
+                    self->displayLayer.hidden = NO;
+                    [self->_callbacks videoContentShown];
+                }
+            }
+        }
+        CFRelease(sampleBuffer);
+    });
     CFRelease(dataBlockBuffer);
     CFRelease(frameBlockBuffer);
-    CFRelease(sampleBuffer);
-    
     return DR_OK;
 }
 
 - (void)setHdrMode:(BOOL)enabled {
+    @synchronized (parameterSetBuffers) { [self updateHDR:enabled]; }
+}
+
+- (void)updateHDR:(BOOL)enabled {
     SS_HDR_METADATA hdrMetadata;
     
     BOOL hasMetadata = enabled && LiGetHdrMetadata(&hdrMetadata);

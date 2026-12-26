@@ -18,6 +18,40 @@ struct PortableVideoGate {
     }
 }
 
+// ScreenCaptureKit reports damage in pixels. A small cursor or blinking caret
+// should retain sharp text. Missing metadata always takes the full update path.
+struct PortableDamage {
+    private var since: Double?
+    private var last = -Double.infinity
+    private var cooldown = -Double.infinity
+
+    static func coverage(_ rects: [NSValue]?, width: Int, height: Int) -> Double? {
+        guard let rects, width > 0, height > 0 else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        var area = 0.0
+        for value in rects {
+            let rect = value.rectValue.intersection(bounds)
+            if !rect.isEmpty { area += rect.width * rect.height }
+        }
+        // Overlap is conservative for motion detection. Never suppress a
+        // nonempty list if its coordinate space differs from the output.
+        if area == 0 && !rects.isEmpty { return nil }
+        return min(1, area / (bounds.width * bounds.height))
+    }
+
+    mutating func moving(_ coverage: Double?, now: Double) -> Bool {
+        guard now >= cooldown, let coverage, coverage >= 0.35 else { since = nil; return false }
+        if now - last > 0.1 || since == nil { since = now }
+        last = now
+        return now - (since ?? now) >= 0.6
+    }
+
+    mutating func reset(at now: Double) {
+        cooldown = now + 3
+        since = nil
+    }
+}
+
 @MainActor
 final class PortableCapture {
     private var videoGate = PortableVideoGate()
@@ -130,6 +164,13 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var capture: SCStream?
     private var encoder: VTCompressionSession?
     private var forceKey = true
+    private var damage = PortableDamage()
+    private var profile: StreamProfile = .balanced
+    private var bitrate: Int?
+    private var original = (width: 0, height: 0)
+    private var restoreTimer: DispatchSourceTimer?
+    private var latest: (CVPixelBuffer, CMTime, CMTime)?
+    private var reduced: Bool { width != original.width }
     private var opus: OpaquePointer?
     // Used only by the serial audio queue. One Opus packet carries 20 ms.
     private static let opusFrames = 960
@@ -143,7 +184,8 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     deinit { if let opus { opus_encoder_destroy(opus) } }
     func setBitrate(_ kbps: Int) {
         queue.async { [weak self] in
-            guard let encoder = self?.encoder else { return }
+            guard let self, let encoder = self.encoder else { return }
+            self.bitrate = kbps * 1000
             VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: kbps * 1000))
         }
     }
@@ -239,16 +281,16 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try await withCheckedThrowingContinuation { continuation in
             queue.async { [self] in
                 continuation.resume(with: Result {
+                    self.profile = profile
+                    original = (width, height)
                     try configureEncoder(width: width, height: height, profile: profile)
                 })
             }
         }
     }
     private func configureEncoder(width: Int, height: Int, profile: StreamProfile) throws {
-        self.width = width
-        self.height = height
         let settings: [CFString: Any] = [kVTCompressionPropertyKey_RealTime:true,
-            kVTCompressionPropertyKey_AllowFrameReordering:false, kVTCompressionPropertyKey_AverageBitRate:profile.bitrate,
+            kVTCompressionPropertyKey_AllowFrameReordering:false, kVTCompressionPropertyKey_AverageBitRate:bitrate ?? profile.bitrate,
             kVTCompressionPropertyKey_ExpectedFrameRate:frameRate(profile), kVTCompressionPropertyKey_MaxKeyFrameInterval:60]
         let fast = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
                     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
@@ -264,6 +306,13 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 refcon: nil, compressionSessionOut: &session) == noErr, let session else { continue }
             if VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary) == noErr,
                VTCompressionSessionPrepareToEncodeFrames(session) == noErr {
+                if let previous = encoder {
+                    VTCompressionSessionCompleteFrames(previous, untilPresentationTimeStamp: .invalid)
+                    VTCompressionSessionInvalidate(previous)
+                }
+                self.width = width
+                self.height = height
+                forceKey = true
                 encoder = session
                 return
             }
@@ -279,6 +328,9 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         queue.async { [self] in
             if let encoder { VTCompressionSessionInvalidate(encoder) }
             encoder = nil
+            restoreTimer?.cancel()
+            restoreTimer = nil
+            latest = nil
         }
     }
     func keyframe() { queue.async { self.forceKey = true } }
@@ -300,7 +352,55 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             return
         }
         guard type == .screen, let buffer = sample.imageBuffer else { return }
-        encode(buffer, timestamp: sample.presentationTimeStamp, duration: sample.duration)
+        let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                    as? [[SCStreamFrameInfo: Any]])?.first
+        let rects = info?[.dirtyRects] as? [NSValue]
+        let coverage = PortableDamage.coverage(rects, width: original.width, height: original.height)
+        if !forceKey && coverage == 0 { return }
+        submitDesktop(buffer, coverage: coverage, now: CACurrentMediaTime(),
+                      timestamp: sample.presentationTimeStamp, duration: sample.duration)
+    }
+
+    func submitDesktop(_ buffer: CVPixelBuffer, coverage: Double?, now: Double, timestamp: CMTime, duration: CMTime) {
+        updateMotion(coverage, now: now)
+        if reduced { latest = (buffer, timestamp, duration) }
+        encode(buffer, timestamp: timestamp, duration: duration)
+    }
+
+    // VideoToolbox scales the input into the compression session's coded
+    // dimensions. Switch only at an IDR and keep the previous session on failure.
+    private func updateMotion(_ coverage: Double?, now: Double) {
+        guard encoder != nil, profile == .responsive || profile == .dataSaver,
+              damage.moving(coverage, now: now) else { return }
+        if !reduced {
+            do {
+                try configureEncoder(width: (original.width * 3 / 4) & ~1,
+                                     height: (original.height * 3 / 4) & ~1, profile: profile)
+            } catch { damage.reset(at: now); return }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.setEventHandler { [weak self] in self?.restoreDetail() }
+            restoreTimer = timer
+            timer.activate()
+        }
+        restoreTimer?.schedule(deadline: .now() + .milliseconds(1200))
+    }
+
+    private func restoreDetail() {
+        guard reduced, encoder != nil else { return }
+        do {
+            try configureEncoder(width: original.width, height: original.height, profile: profile)
+        } catch {
+            restoreTimer?.schedule(deadline: .now() + .seconds(3))
+            return
+        }
+        damage.reset(at: CACurrentMediaTime())
+        restoreTimer?.cancel()
+        restoreTimer = nil
+        // A static desktop may produce no new samples once scrolling stops.
+        if let (buffer, time, duration) = latest {
+            latest = nil
+            encode(buffer, timestamp: time, duration: duration)
+        }
     }
     // VideoToolbox owns the compressed memory. Retain its block until framing
     // completes, and flatten only when the sample has discontiguous storage.
@@ -347,7 +447,7 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let vps = hevc ? parameter(0) : nil
             guard (!hevc || vps != nil), let sps = parameter(hevc ? 1 : 0), let pps = parameter(hevc ? 2 : 1), (1...3_900_000).contains(block.dataLength) else { self.keyframe(); return }
             guard let bytes = Self.encodedBytes(block) else { self.keyframe(); return }
-            self.deliver(.video(VideoFrame(bytes:bytes,sps:sps,pps:pps,width:self.width,height:self.height,vps:vps)))
+            self.deliver(.video(VideoFrame(bytes:bytes,sps:sps,pps:pps,width:Int(format.dimensions.width),height:Int(format.dimensions.height),vps:vps)))
         }
         if result != noErr { forceKey = true }
     }

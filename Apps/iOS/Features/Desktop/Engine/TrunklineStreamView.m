@@ -77,6 +77,9 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     
     // iOS 13.4 mouse support
     NSInteger lastMouseButtonMask;
+    CALayer *pointerHint;
+    CGPoint previousPointer;
+    CFTimeInterval previousPointerTime;
     float lastMouseX;
     float lastMouseY;
     CGPoint lastScrollTranslation;
@@ -721,6 +724,39 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     LiSendMousePositionEvent(x, y, width, height);
 }
 
+// Only extrapolate absolute coordinates. The remote mouse always receives
+// the measured position, including during clicks and precision drags.
+- (void)showPointerHint:(CGPoint)point {
+    CGRect canvas = [TrunklineViewport canvasRectInView:self encodedAspect:streamAspectRatio];
+    CFTimeInterval now = CACurrentMediaTime(), dt = now - previousPointerTime;
+    CGFloat dx = point.x - previousPointer.x, dy = point.y - previousPointer.y;
+    previousPointer = point;
+    previousPointerTime = now;
+    CGFloat distance = hypot(dx, dy);
+    if (dt <= 0 || dt > 0.08 || distance < 0.5 || distance > 100) return;
+    CGFloat lead = MIN(0.008 / dt, 8 / distance);
+    if (!pointerHint) {
+        pointerHint = [CALayer layer];
+        pointerHint.bounds = CGRectMake(0, 0, 10, 10);
+        pointerHint.cornerRadius = 5;
+        pointerHint.borderWidth = 1.5;
+        pointerHint.borderColor = UIColor.whiteColor.CGColor;
+        pointerHint.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.35].CGColor;
+        pointerHint.opacity = 0;
+        [self.layer addSublayer:pointerHint];
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    pointerHint.position = CGPointMake(MIN(CGRectGetMaxX(canvas), MAX(CGRectGetMinX(canvas), point.x + dx * lead)),
+                                       MIN(CGRectGetMaxY(canvas), MAX(CGRectGetMinY(canvas), point.y + dy * lead)));
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @0.85;
+    fade.toValue = @0;
+    fade.duration = 0.09;
+    [pointerHint addAnimation:fade forKey:@"motion"];
+    [CATransaction commit];
+}
+
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse {
     CGPoint normalizedLocation = [self adjustCoordinatesForVideoArea:location];
     CGSize videoSize = [self getVideoAreaSize];
@@ -742,6 +778,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
             short x = (short)lround(normalizedLocation.x / videoSize.width * maximum);
             short y = (short)lround(normalizedLocation.y / videoSize.height * maximum);
             [self emitPointerX:x y:y width:reference height:reference];
+            if (!UIAccessibilityIsReduceMotionEnabled()) [self showPointerHint:location];
         }
         
         if (isMouse) {

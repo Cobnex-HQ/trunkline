@@ -17,10 +17,11 @@ Trunkline’s adapted client files retain upstream copyrights and dated modifica
 | Adaptation | Change |
 | --- | --- |
 | Absolute/relative touch, controller and on-screen controls | Non-owning view/delegate references, direct finger targets and timer cleanup |
-| `TrunklineStreamView.m` and `TrunklineKeyboardSupport.m` | Weak references, native text composition, layout-aware shortcuts and hardware-key release on cancellation |
+| `TrunklineStreamView.m` and `TrunklineKeyboardSupport.m` | Weak references, local cursor prediction, native text composition, layout-aware shortcuts and hardware-key release on cancellation |
 | `TrunklineDataManager.m` | Initialise the settings ID so saving direct-touch mode succeeds |
 | `Engines/Client/TrunklineInputStream.c` | Coalesce movement only between button events, preserving tap and drag targets |
-| `TrunklineVideoDecoderRenderer.m` | Keep video running during UIKit gestures and recover from unsupported codecs |
+| `TrunklineVideoDecoderRenderer.m` | Prepare frames on a serial queue, recycle compressed buffers, pace bursts and keep video running during gestures |
+| `TrunklineConnection.m` | Allocate pooled pictures, validate fragment lengths and feed SDL audio from a bounded PCM ring |
 
 Both Moonlight licence files retain the exact App Store exception. It does not extend automatically to Sunshine, other dependencies or all Trunkline contributions. Trunkline’s root licence is unchanged. Upstream names remain in legal credits without implying endorsement or trademark permission.
 

@@ -127,6 +127,7 @@ targets:
       - main.m
       - Database/DataManager.m
       - Stream/StreamManager.m
+      - Stream/Connection.m
       - Stream/VideoDecoderRenderer.m
       - Images.xcassets
       - Limelight-Info.plist

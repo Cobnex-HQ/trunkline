@@ -1,3 +1,4 @@
+#import "TrunklinePlayback.h"
 #import <XCTest/XCTest.h>
 #import <QuartzCore/QuartzCore.h>
 #import "StreamManager.h"
@@ -23,7 +24,53 @@ extern CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t 
 
 @interface StreamStatisticsTests : XCTestCase
 @end
+extern OSStatus TLWrapFrame(void *data, size_t length, CMBlockBufferRef *out);
+
 @implementation StreamStatisticsTests
+- (void)testFrameReuseWaitsForFinalCoreMediaRelease {
+    void *bytes = TLFrameAllocate(16384);
+    XCTAssertTrue(bytes != NULL);
+    CMBlockBufferRef block = NULL;
+    XCTAssertEqual(TLWrapFrame(bytes, 16384, &block), noErr);
+    if (!block) { free(bytes); return; }
+    CFRetain(block);
+    CFRelease(block);
+    void *other = TLFrameAllocate(16384);
+    XCTAssertTrue(other != bytes);
+    CFRelease(block);
+    void *again = TLFrameAllocate(16384);
+    XCTAssertTrue(again == bytes);
+    free(again);
+    free(other);
+}
+
+- (void)testPCMOverflowWrapAndUnderrun {
+    TLPCM q;
+    TLReset(&q, 8);
+    atomic_store(&q.written, UINT32_MAX - 2);
+    atomic_store(&q.read, UINT32_MAX - 2);
+    unsigned char bytes[8];
+    XCTAssertTrue(TLWrite(&q, "ABCDEFGH", 8));
+    XCTAssertFalse(TLWrite(&q, "I", 1));
+    XCTAssertEqual(TLRead(&q, bytes, 3), 3u);
+    XCTAssertEqual(memcmp(bytes, "ABC", 3), 0);
+    XCTAssertTrue(TLWrite(&q, "IJ", 2));
+    XCTAssertEqual(TLRead(&q, bytes, 8), 7u);
+    XCTAssertEqual(memcmp(bytes, "DEFGHIJ", 8), 0);
+}
+
+- (void)testJitterProtectionExpiresAndNeverHoldsLastFrame {
+    int guardTicks = 0;
+    XCTAssertEqual(TLFrameBudget(0, true, 1./60, 60, &guardTicks), 0);
+    XCTAssertEqual(TLFrameBudget(2, true, 1./60, 60, &guardTicks), 1);
+    for (int i = 0; i < 30; ++i)
+        XCTAssertEqual(TLFrameBudget(1, true, 1./60, 60, &guardTicks), 1);
+    XCTAssertEqual(TLFrameBudget(2, true, 1./60, 60, &guardTicks), 2);
+    XCTAssertEqual(TLFrameBudget(20, false, 1./60, 60, &guardTicks), 4);
+    guardTicks = 20;
+    XCTAssertEqual(TLFrameBudget(2, true, 1./30, 60, &guardTicks), 2);
+}
+
 - (void)testAnnexBDelimitersAtVectorBoundariesAndShortTails {
     for (size_t width = 3; width <= 4; width++) {
         for (size_t payload = 1; payload <= 96; payload++) {

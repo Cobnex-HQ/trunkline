@@ -177,6 +177,51 @@ final class MacDesktopTests: XCTestCase {
         XCTAssertEqual(fragmented, contiguous)
     }
 
+    func testDamageAndMotionHysteresis() {
+        XCTAssertNil(PortableDamage.coverage(nil, width: 100, height: 100))
+        XCTAssertEqual(PortableDamage.coverage([], width: 100, height: 100), 0)
+        let caret = NSValue(rect: CGRect(x: 98, y: 0, width: 20, height: 10))
+        XCTAssertEqual(PortableDamage.coverage([caret], width: 100, height: 100), 0.002)
+        var state = PortableDamage()
+        for step in 0...20 {
+            XCTAssertFalse(state.moving(0.01, now: Double(step) / 20))
+        }
+        XCTAssertFalse(state.moving(1, now: 2))
+        XCTAssertFalse(state.moving(1, now: 3))
+        for step in 1...14 { _ = state.moving(0.6, now: 3 + Double(step) / 20) }
+        XCTAssertTrue(state.moving(0.6, now: 3.75))
+        state.reset(at: 4)
+        XCTAssertFalse(state.moving(1, now: 5))
+    }
+
+    func testMotionEncoderReturnsToSharpStaticKeyframe() async throws {
+        let receivedSmall = OSAllocatedUnfairLock(initialState: false)
+        let small = expectation(description: "Reduced IDR")
+        let restored = expectation(description: "Static full-size IDR")
+        let stream = PortableStream(display: 0, audio: false) { message in
+            guard case .video(let frame) = message, frame.isKeyframe else { return }
+            if frame.width == 240 && frame.height == 180 {
+                receivedSmall.withLock { $0 = true }
+                small.fulfill()
+            }
+            if frame.width == 320 && frame.height == 240 && receivedSmall.withLock({ $0 }) { restored.fulfill() }
+        }
+        defer { stream.stop() }
+        try await stream.prepare(width: 320, height: 240, profile: .responsive)
+        var pixel: CVPixelBuffer?
+        let options = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        XCTAssertEqual(CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, options, &pixel), kCVReturnSuccess)
+        let buffer = try XCTUnwrap(pixel)
+        stream.queue.sync {
+            for i in 0...16 {
+                stream.submitDesktop(buffer, coverage: 1, now: Double(i) / 20,
+                    timestamp: CMTime(value: Int64(i), timescale: 20), duration: CMTime(value: 1, timescale: 20))
+            }
+            stream.flush()
+        }
+        await fulfillment(of: [small, restored], timeout: 5, enforceOrder: true)
+    }
+
     func testAndroidEncoderProducesAVCCKeyframeWithoutScreenCapture() async throws {
         try await checkPortableKeyframe(hevc: false)
     }

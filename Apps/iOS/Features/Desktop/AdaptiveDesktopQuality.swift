@@ -16,7 +16,13 @@ final class AdaptiveDesktopQuality: ObservableObject {
             session = state.session
             policy = AdaptiveStreamPolicy(maximumKbps: min(ceiling, state.maximum), appliedKbps: state.applied)
         }
-        guard let kbps = policy?.observe(loss: loss, sampleTime: sampleTime, now: now) else { return }
+        let heat: AdaptiveStreamPolicy.Heat
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical: heat = .critical
+        case .serious: heat = .serious
+        default: heat = .normal
+        }
+        guard let kbps = policy?.observe(loss: loss, sampleTime: sampleTime, now: now, heat: heat) else { return }
         controls.perform(.desktopBitrate(session: state.session, kbps: kbps))
         pending = controls.pending
         if pending == nil { stopped = true }

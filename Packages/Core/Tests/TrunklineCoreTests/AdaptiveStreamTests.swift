@@ -2,6 +2,16 @@ import XCTest
 @testable import TrunklineCore
 
 final class AdaptiveStreamTests: XCTestCase {
+    func testThermalLimitsAndGradualRecovery() {
+        var policy = AdaptiveStreamPolicy(maximumKbps: 10000)
+        XCTAssertEqual(policy.observe(loss: 0, sampleTime: 1, now: 1, heat: .serious), 7000)
+        XCTAssertEqual(policy.observe(loss: 0, sampleTime: 2, now: 2, heat: .critical), 4000)
+        for t in 3...25 {
+            XCTAssertNil(policy.observe(loss: 0, sampleTime: Double(t), now: Double(t), heat: .critical))
+        }
+        XCTAssertEqual(policy.observe(loss: 0, sampleTime: 26, now: 26), 4400)
+    }
+
     func testSustainedSevereLossCutsBitrateAcrossConsecutiveWindows() {
         var policy = AdaptiveStreamPolicy(maximumKbps: 20_000)
         XCTAssertNil(policy.observe(loss: 0.15, sampleTime: 1, now: 1))
