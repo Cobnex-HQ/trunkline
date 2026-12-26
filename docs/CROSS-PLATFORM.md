@@ -56,7 +56,7 @@ The Kotlin clients do not use Apple Away tickets or create a VPN. Keep a separat
 Use JDK 21 and Android SDK 37.0. Set ANDROID_HOME to the SDK directory. From Apps/Kotlin run the following command, using gradlew.bat in Windows Command Prompt.
 
 ```sh
-./gradlew :desktop:test :desktop:distZip :desktop:installDist :android:assembleDebug :android:lintDebug
+./gradlew :shared:test :desktop:test :desktop:distZip :desktop:installDist :android:assembleDebug :android:lintDebug
 ```
 
 The Android development APK is under android/build/outputs/apk/debug. Extract desktop/build/distributions/Trunkline.zip and run bin/Trunkline.bat on Windows or bin/Trunkline on Linux with a desktop Java runtime 17 or newer. To build the per-user Windows installer, install NSIS and run packaging/windows.ps1 in PowerShell. It verifies the bundled Temurin 21 runtime by SHA-256. On Debian run ./packaging/linux.sh. Both installers are written to desktop/build/distributions. Apple builds use the regenerated Xcode project.

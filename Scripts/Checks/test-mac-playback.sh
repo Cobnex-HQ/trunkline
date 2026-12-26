@@ -1,7 +1,7 @@
 #!/bin/bash
 # Exercise native rendering and silent Opus playback without screen capture.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 mkdir -p .build
 fixture=$(mktemp -d "$PWD/.build/playback.XXXXXX")
 trap 'rm -f "$fixture/fixture.h264"; rmdir "$fixture"' EXIT

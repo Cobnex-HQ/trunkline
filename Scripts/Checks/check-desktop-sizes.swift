@@ -4,7 +4,7 @@ import Foundation
 
 let arguments = CommandLine.arguments.dropFirst().compactMap(Double.init)
 guard CommandLine.arguments.count == 3, arguments.count == 2, arguments.allSatisfy({ $0.isFinite && $0 > 0 }) else {
-    fputs("Usage: swift Scripts/check-desktop-sizes.swift DEVICE_WIDTH DEVICE_HEIGHT\n", stderr)
+    fputs("Usage: swift Scripts/Checks/check-desktop-sizes.swift DEVICE_WIDTH DEVICE_HEIGHT\n", stderr)
     exit(2)
 }
 let ratio = arguments[0] / arguments[1]

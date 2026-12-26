@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-root = Path(__file__).resolve().parent.parent
+root = Path(__file__).resolve().parents[2]
 files = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z']).decode().split('\0')
 forbidden = {'.build', 'target', 'Private', 'Local', 'Applications', 'dist', 'node_modules', 'xcuserdata', '__pycache__'}
 failures = []

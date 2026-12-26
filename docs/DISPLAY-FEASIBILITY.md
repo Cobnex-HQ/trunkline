@@ -18,7 +18,7 @@ The following smoke test temporarily connects two displays and checks their pixe
 
 ```sh
 mkdir -p .build
-xcrun clang -DDEBUG=1 -fobjc-arc -framework Foundation -framework CoreGraphics Apps/macOS/Features/Desktop/TabletDisplay.m Scripts/check-tablet-display.m -o .build/check-tablet-display
+xcrun clang -DDEBUG=1 -fobjc-arc -framework Foundation -framework CoreGraphics Apps/macOS/Features/Desktop/TabletDisplay.m Scripts/Checks/check-tablet-display.m -o .build/check-tablet-display
 .build/check-tablet-display
 ```
 
@@ -33,8 +33,8 @@ Checked with Xcode 27.2 and the macOS 27.2 SDK. Public CoreGraphics and ScreenCa
 Run the read-only probe with the target device’s current usable width and height:
 
 ```sh
-swift Scripts/check-desktop-sizes.swift 1488 2266
-swift Scripts/check-desktop-sizes.swift 2266 1488
+swift Scripts/Checks/check-desktop-sizes.swift 1488 2266
+swift Scripts/Checks/check-desktop-sizes.swift 2266 1488
 ```
 
 The development Mac advertised 60 modes. None matched either example ratio within 0.5%. Device models, window sizes and attached monitors differ, so rerun with the actual dimensions. The probe makes no display changes.

@@ -1,6 +1,6 @@
 // Run from the repository root with the command in docs/DISPLAY-FEASIBILITY.md.
 // This briefly adds a real display to the logged-in Mac. No physical mode changes.
-#import "../Apps/macOS/Features/Desktop/TabletDisplay.h"
+#import "../../Apps/macOS/Features/Desktop/TabletDisplay.h"
 #import <CoreGraphics/CoreGraphics.h>
 
 // Query from a separate process like TrunklineDesktop, avoiding a stale

@@ -159,7 +159,7 @@ def package_mac(app, output):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
-    p = sub.add_parser('mac'); p.add_argument('--app', type=Path, required=True); p.add_argument('--output', type=Path, default=Path('dist'))
+    p = sub.add_parser('mac'); p.add_argument('--app', type=Path, required=True); p.add_argument('--output', type=Path, default=Path('dist/macOS'))
     p = sub.add_parser('source'); p.add_argument('--output', type=Path, required=True)
     p = sub.add_parser('verify'); p.add_argument('--app', type=Path, required=True)
     args = parser.parse_args()

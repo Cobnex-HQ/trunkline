@@ -11,11 +11,11 @@ Run development setup and generate the project. Use a paid Apple Developer team 
 ```sh
 python3 Scripts/dev.py ios
 python3 Scripts/release.py archive ios --team YOURTEAMID \
-  --output dist/Trunkline-iOS.xcarchive
-python3 Scripts/audit-ios.py --archive dist/Trunkline-iOS.xcarchive \
-  --report dist/ios-preflight.json
+  --output dist/iOS/Trunkline-iOS.xcarchive
+python3 Scripts/audit-ios.py --archive dist/iOS/Trunkline-iOS.xcarchive \
+  --report dist/iOS/ios-preflight.json
 python3 Scripts/release.py ios-export --team YOURTEAMID \
-  --archive dist/Trunkline-iOS.xcarchive --output dist/ios-export
+  --archive dist/iOS/Trunkline-iOS.xcarchive --output dist/iOS/ios-export
 ```
 
 Replace `YOURTEAMID` with your ten-character team ID. `ios-export` creates a local export without uploading. Validate and upload through Xcode Organizer, or upload the IPA with Transporter. Complete external TestFlight review before beta testing, then submit to App Review.

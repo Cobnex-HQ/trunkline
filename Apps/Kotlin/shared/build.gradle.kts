@@ -4,5 +4,6 @@ java { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaV
 dependencies {
     api("com.google.code.gson:gson:2.13.2")
     testImplementation(kotlin("test"))
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.12.2")
 }
 tasks.test { useJUnitPlatform() }

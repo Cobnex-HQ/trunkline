@@ -6,33 +6,33 @@ export CLANG_MODULE_CACHE_PATH="$PWD/.build/clang"
 export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/clang"
 ios_build_dir="${TRUNKLINE_IOS_DERIVED_DATA:-.build/ios-device}"
 python3 Scripts/verify-streaming-vendor.py
-Scripts/verify-input-ordering.sh
-sh Scripts/verify-terminal-power.sh
+Scripts/Checks/verify-input-ordering.sh
+sh Scripts/Checks/verify-terminal-power.sh
 python3 -m unittest discover -s Tests/Tooling
 clang -Wall -Wextra -Werror Services/DesktopSupervisor/main.c -o .build/TrunklineDesktopSupervisor
-python3 Scripts/test-desktop-supervisor.py .build/TrunklineDesktopSupervisor
+python3 Scripts/Checks/test-desktop-supervisor.py .build/TrunklineDesktopSupervisor
 swift test --package-path Packages/Core --scratch-path .build/core --disable-sandbox
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/macOS/Features/Files/HostFiles.swift Apps/iOS/Features/Files/ClientFiles.swift Tests/Native/HostFilesCheck.swift -o .build/host-files-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/macOS/Features/Files/HostFiles.swift Apps/Shared/Files/ClientFiles.swift Tests/Native/HostFilesCheck.swift -o .build/host-files-check
 .build/host-files-check
 swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/macOS/Features/Files/HostFiles.swift Tests/Native/ResumableHostCheck.swift -o .build/resumable-host-check
 .build/resumable-host-check
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/iOS/Features/Files/ClientFiles.swift Tests/Native/ClientFilesCheck.swift -o .build/client-files-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/Shared/Files/ClientFiles.swift Tests/Native/ClientFilesCheck.swift -o .build/client-files-check
 .build/client-files-check
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/iOS/Features/Files/ClientFiles.swift Tests/Native/FileCompatibilityCheck.swift -o .build/file-compatibility-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/Shared/Files/ClientFiles.swift Tests/Native/FileCompatibilityCheck.swift -o .build/file-compatibility-check
 .build/file-compatibility-check
 swiftc -parse-as-library Apps/macOS/Features/Desktop/DesktopPairingCoordinator.swift Tests/Native/DesktopPairingCheck.swift -o .build/desktop-pairing-check
 .build/desktop-pairing-check
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/iOS/Features/Controls/ClientControls.swift Tests/Native/ClientControlsCheck.swift -o .build/client-controls-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/Shared/Controls/ClientControls.swift Tests/Native/ClientControlsCheck.swift -o .build/client-controls-check
 .build/client-controls-check
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/iOS/Features/Controls/ClientControls.swift Tests/Native/DesktopDisplayClientCheck.swift -o .build/desktop-display-client-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/Shared/Controls/ClientControls.swift Tests/Native/DesktopDisplayClientCheck.swift -o .build/desktop-display-client-check
 .build/desktop-display-client-check
 swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/macOS/Features/Power/HostPower.swift Apps/macOS/Features/Controls/MacControls.swift Tests/Native/DesktopDisplayHostCheck.swift -o .build/desktop-display-host-check
 .build/desktop-display-host-check
 swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/macOS/Features/Desktop/DesktopHost.swift Tests/Native/DesktopHostRefreshCheck.swift -o .build/desktop-host-refresh-check
 .build/desktop-host-refresh-check
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/iOS/Features/Controls/ClientControls.swift Tests/Native/WindowControlsCheck.swift -o .build/window-controls-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/Shared/Controls/ClientControls.swift Tests/Native/WindowControlsCheck.swift -o .build/window-controls-check
 .build/window-controls-check
-swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/iOS/Features/Controls/ClientControls.swift Tests/Native/WindowPaginationCheck.swift -o .build/window-pagination-check
+swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/Shared/Controls/ClientControls.swift Tests/Native/WindowPaginationCheck.swift -o .build/window-pagination-check
 .build/window-pagination-check
 swiftc -parse-as-library Packages/Core/Sources/TrunklineCore/*.swift Apps/macOS/Features/Power/HostPower.swift Apps/macOS/Features/Controls/MacControls.swift Tests/Native/HostControlsCheck.swift -o .build/host-controls-check
 .build/host-controls-check

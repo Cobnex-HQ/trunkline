@@ -28,17 +28,17 @@ jobs:
       - name: Tooling tests
         run: python3 -m unittest discover -s Tests/Tooling
       - name: Input ordering regression
-        run: Scripts/verify-input-ordering.sh
+        run: Scripts/Checks/verify-input-ordering.sh
       - name: Swift core tests
         run: swift test --package-path Packages/Core --scratch-path .build/core --disable-sandbox
       - name: Terminal and power regressions
-        run: sh Scripts/verify-terminal-power.sh
+        run: sh Scripts/Checks/verify-terminal-power.sh
       - name: Mac companion connection regressions
-        run: sh Scripts/verify-mac-client.sh
+        run: sh Scripts/Checks/verify-mac-client.sh
       - name: Rust transport tests
         run: cargo test --locked --manifest-path Packages/Transport/Cargo.toml
       - name: Public source policy
-        run: python3 Scripts/check-public-source.py
+        run: python3 Scripts/Checks/check-public-source.py
   companion:
     name: iOS simulator build
     runs-on: macos-15
@@ -76,10 +76,10 @@ jobs:
         run: xcrun simctl bootstatus "$TEST_SIMULATOR" -b
       - name: Companion regression tests
         timeout-minutes: 15
-        run: Scripts/verify-companion.sh "$TEST_SIMULATOR"
+        run: Scripts/Checks/verify-companion.sh "$TEST_SIMULATOR"
       - name: Viewport regression tests
         timeout-minutes: 10
-        run: Scripts/verify-viewport.sh "$TEST_SIMULATOR"
+        run: Scripts/Checks/verify-viewport.sh "$TEST_SIMULATOR"
       - name: Preserve failed test diagnostics
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

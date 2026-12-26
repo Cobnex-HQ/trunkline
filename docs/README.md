@@ -14,6 +14,8 @@ Start with the [repository README](../README.md) to install tools and build from
 | Guide | What it answers |
 | --- | --- |
 | [Development](DEVELOPMENT.md) | Setup, incremental builds, signing, generated files and troubleshooting |
+| [Cross-platform setup](CROSS-PLATFORM.md) | Android, Windows and Linux builds, pairing and streaming |
+| [Android interface](ANDROID-MATERIAL3.md) | Phone and tablet layouts, navigation and themes |
 | [Architecture](ARCHITECTURE.md) | Module ownership, source entry points, streaming and input boundaries |
 | [Testing](TESTING.md) | Suite selection, simulator commands, CI coverage and device acceptance |
 | [Validation record](VALIDATION.md) | What was tested, when, and what remains unverified |

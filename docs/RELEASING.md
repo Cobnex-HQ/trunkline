@@ -14,7 +14,7 @@ Build the desktop runtime and project using the development guide. Keep archive 
 ```sh
 python3 Scripts/release.py archive mac --arch arm64 --team YOURTEAMID \
   --identity 'Developer ID Application: YOUR PUBLISHER (YOURTEAMID)' \
-  --output dist/Trunkline-Mac.xcarchive
+  --output dist/macOS/Trunkline-Mac.xcarchive
 ```
 
 Advertise Apple silicon first. Use `--arch x86_64` only with a matching runtime tested on Intel. This does not create a universal binary.
@@ -23,9 +23,9 @@ Store notarization credentials in Keychain using the interactive command below. 
 
 ```sh
 xcrun notarytool store-credentials trunkline-notary
-python3 Scripts/release.py mac --archive dist/Trunkline-Mac.xcarchive \
+python3 Scripts/release.py mac --archive dist/macOS/Trunkline-Mac.xcarchive \
   --identity 'Developer ID Application: YOUR PUBLISHER (YOURTEAMID)' \
-  --notary-profile trunkline-notary --output dist
+  --notary-profile trunkline-notary --output dist/macOS
 ```
 
 Packaging checks every bundled Mach-O signature, secure timestamps, Hardened Runtime, helpers and deployment targets. It rejects debugger entitlements and works on a staging copy of the archive. Installed apps stay unchanged.

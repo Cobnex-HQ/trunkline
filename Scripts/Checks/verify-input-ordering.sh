@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 mkdir -p .build
 core=Vendor/MoonlightCore
 clang -std=gnu11 -DNDEBUG -DHAS_SOCKLEN_T -I "$core/src" -I "$core/enet/include" \

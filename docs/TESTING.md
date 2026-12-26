@@ -12,12 +12,14 @@ Run commands from the repository root with the development prerequisites install
 | --- | --- |
 | Python setup, packaging or release tooling | `python3 -m unittest discover -s Tests/Tooling` |
 | Shared Swift protocol, geometry or policy | `swift test --package-path Packages/Core --scratch-path .build/core --disable-sandbox` |
+| Kotlin protocol, playback queues, layouts and desktop sessions | `Apps/Kotlin/gradlew -p Apps/Kotlin :shared:test :desktop:test` |
+| Android build and lint | `Apps/Kotlin/gradlew -p Apps/Kotlin :android:assembleDebug :android:lintDebug` |
 | Rust transport | `cargo test --locked --manifest-path Packages/Transport/Cargo.toml` |
-| Companion connection, keyboard or workspace | `Scripts/verify-companion.sh SIMULATOR_UDID` after setup |
-| UIKit viewport and touch mapping | `Scripts/verify-viewport.sh SIMULATOR_UDID` after setup, followed by hardware acceptance |
-| Client movement/button ordering | `Scripts/verify-input-ordering.sh` after dependency preparation |
-| Terminal launch, resize, exit and remote keep-awake | `sh Scripts/verify-terminal-power.sh` on macOS, then companion tests |
-| Mac sharing confirmations and connection lifecycle | `sh Scripts/verify-mac-client.sh` on macOS |
+| Companion connection, keyboard or workspace | `Scripts/Checks/verify-companion.sh SIMULATOR_UDID` after setup |
+| UIKit viewport and touch mapping | `Scripts/Checks/verify-viewport.sh SIMULATOR_UDID` after setup, followed by hardware acceptance |
+| Client movement/button ordering | `Scripts/Checks/verify-input-ordering.sh` after dependency preparation |
+| Terminal launch, resize, exit and remote keep-awake | `sh Scripts/Checks/verify-terminal-power.sh` on macOS, then companion tests |
+| Mac sharing confirmations and connection lifecycle | `sh Scripts/Checks/verify-mac-client.sh` on macOS |
 | Native layouts, sheets and orientation | [Simulator screenshot review](../Tests/UIReview/README.md), plus MacClientTests for Mac window captures |
 | iOS release archive | `python3 Scripts/audit-ios.py --archive PATH.xcarchive --report .build/ios-preflight.json` |
 
@@ -36,15 +38,15 @@ xcodebuild -project Trunkline.xcodeproj -scheme Trunkline \
 For simulator regression tests, find a bootable iPhone or iPad with `xcrun simctl list devices available`, then run:
 
 ```sh
-Scripts/verify-companion.sh SIMULATOR_UDID
-Scripts/verify-viewport.sh SIMULATOR_UDID
+Scripts/Checks/verify-companion.sh SIMULATOR_UDID
+Scripts/Checks/verify-viewport.sh SIMULATOR_UDID
 ```
 
 The companion suite replays isolated Claude startup captures from `Tests/Fixtures/ClaudeStartup`. It checks redraws, menu keys and rotation without installing Claude or using an account.
 
 The native terminal check starts the production PTY launcher with colour-disabled parent settings. It verifies the child environment and real resize signals in both directions. The same suite checks shell exit and foreground-process cleanup. It uses temporary sessions and does not stop user sessions.
 
-`Scripts/verify.sh` runs native integration checks and builds both apps. Build the Mac host first to prepare its runtime. Input-ordering checks cover rapid taps, drag endpoints and coalescing. `Scripts/verify-desktop-pointer.sh` checks engine targets and delayed cursor snapshots. Read the window and device scripts’ usage before running them.
+`Scripts/verify.sh` runs native integration checks and builds both apps. Build the Mac host first to prepare its runtime. Input-ordering checks cover rapid taps, drag endpoints and coalescing. `Scripts/Checks/verify-desktop-pointer.sh` checks engine targets and delayed cursor snapshots. Read the window and device scripts’ usage before running them.
 
 Use an available device ID for `SIMULATOR_UDID`. Test results are in Derived Data under `Logs/Test/*.xcresult`. Set `TRUNKLINE_SIM_DERIVED_DATA=.build/ios-simulator` to reuse the build above. Otherwise the scripts use separate defaults. Open results in Xcode and redact diagnostics before sharing.
 
@@ -72,7 +74,7 @@ Check local Wi-Fi, a different Wi-Fi network and cellular independently. Simulat
 
 ## Mac client
 
-Run `sh Scripts/verify-mac-client.sh` for the real local TCP fixture. It checks authentication, admission rejection, cancellation and preservation of a prepared away tunnel. The `MacClientTests` Xcode scheme checks AppKit pointer mapping, input release and real H.264 decoding.
+Run `sh Scripts/Checks/verify-mac-client.sh` for the real local TCP fixture. It checks authentication, admission rejection, cancellation and preservation of a prepared away tunnel. The `MacClientTests` Xcode scheme checks AppKit pointer mapping, input release and real H.264 decoding.
 
 ```sh
 xcodebuild -project Trunkline.xcodeproj -scheme MacClientTests \

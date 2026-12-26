@@ -7,7 +7,7 @@ The bundled Mac engine captures a physical display with `AVCaptureScreenInput` i
 ScreenCaptureKit can exclude a window from display capture. The experiment checks that property before replacing any capture backend:
 
 ```sh
-sh Scripts/check-privacy-capture.sh
+sh Scripts/Checks/check-privacy-capture.sh
 ```
 
 This builds and opens **Trunkline Privacy Check**, a separate local test app. If macOS asks, approve Screen Recording for that app, then quit and reopen it. Existing Trunkline permissions are untouched. The probe creates a small green window covered by a black window. It checks whether unfiltered capture is black and filtered capture is green. Images stay in memory. Only status and a message are saved to `.build/privacy-capture/result.json`.

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 probe_app=".build/privacy-capture/Trunkline Privacy Check.app"
 mkdir -p "$probe_app/Contents/MacOS"
 cat > "$probe_app/Contents/Info.plist" <<'PLIST'

@@ -88,6 +88,10 @@ Quality, input mode, motion, statistics, adaptive quality and clipboard consent 
 | --- | --- |
 | `Apps/iOS` | Companion app, feature views, desktop client integration and design system |
 | `Apps/macOS` | Host app and desktop, terminal, controls, files and power features |
+| `Apps/Shared` | Apple connection diagnostics, controls, file handling and desktop preview |
+| `Apps/Kotlin/android` | Android phone and tablet client |
+| `Apps/Kotlin/desktop` | Windows and Linux desktop client and host |
+| `Apps/Kotlin/shared` | Kotlin session, media and file transfer logic |
 | `Packages/Core` | Shared Swift protocol, identity, state and policy. Independently testable |
 | `Packages/Transport` | Rust transport library, helper executable and C bridge |
 | `Services/DesktopSupervisor` | Small native desktop process supervisor |
@@ -96,9 +100,16 @@ Quality, input mode, motion, statistics, adaptive quality and clipboard consent 
 | `Vendor` | Small source dependencies with their original licences |
 | `Tests` | Companion, native integration and development-tool checks |
 | `Scripts` | Setup, build, verification and local packaging tools |
+| `Scripts/Checks` | Focused simulator, native integration and source checks |
 | `Assets/Branding` | Glacier Fold vector sources and icon assets |
 
 `project.yml` defines the Xcode project. Run `python3 Scripts/dev.py setup` to regenerate the ignored `.xcodeproj`. Build outputs, downloads, credentials and local signing settings stay out of Git.
+
+## Local builds and screenshots
+
+Keep current packages in `dist/{Android,iOS,macOS,Windows,Linux,Portable}` and older bundles under `dist/Archive/YYYY-MM`. The Portable folder holds the cross-platform desktop ZIP. Keep compiler caches in `.build` or Gradle's build directories.
+
+Place approved PNGs under `dist/Screenshots` in `Android/Phone`, `Android/Tablet`, `iPhone`, `iPad` or `Desktop`. Run `make catalog` after adding or replacing files. Open `dist/index.html` for packages and `dist/Screenshots/index.html` for the gallery. The screenshot ZIP includes only the gallery and its images. Run `(cd dist && shasum -a 256 -c SHA256SUMS)` to check the indexed files. Archives stay outside the catalog.
 
 ## Contribute
 

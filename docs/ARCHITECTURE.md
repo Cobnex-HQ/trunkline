@@ -13,9 +13,13 @@ Apps/iOS ───────── authenticated application protocol ──�
 
 ## Module boundaries
 
-Both apps use `TrunklineCore` for messages, connections, security and shared policy such as session admission and viewport geometry. Keep platform UI outside this Swift package.
+Both Apple apps use `TrunklineCore` for messages, connections, security and shared policy such as session admission and viewport geometry. Keep platform UI outside this Swift package.
 
-`App/` assembles each app. `Features/` contains its feature code. Resources and the companion design system have separate folders. Some feature models remain large and need further splitting.
+`App/` assembles each app. `Features/` contains its feature code. Resources and the companion design system have separate folders. The iOS review screens live in `Apps/iOS/Features/Review`. On macOS, display capture belongs to `Features/Desktop` and refresh preferences belong to `Features/Settings`.
+
+Both Xcode targets include `Apps/Shared`. Use its `Connection`, `Controls`, `Desktop` and `Files` directories for Apple client code used by both targets. Keep shared protocol and policy types in `Packages/Core`. Regenerate the Xcode project with `xcodegen generate` after moving sources.
+
+`Apps/Kotlin` is a single Gradle project. Its `android` module owns the phone and tablet UI and Android playback. The `desktop` module owns Swing, host capture and desktop integrations. Both use `shared` for the session protocol, transfers, media queues and layout rules. Place platform-independent tests under `shared/src/test` and host integration tests under `desktop/src/test`.
 
 `Packages/Transport` builds a Rust static library for physical iOS devices and the Mac helper `TrunklineRemote`. The crate is still named `trunkline-p2p-probe`. Its C interface is in `iOS/P2PProbe.h`. Simulator tests do not prove cellular connectivity.
 

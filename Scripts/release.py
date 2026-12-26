@@ -234,7 +234,7 @@ def main():
     p = sub.add_parser('ios-export'); p.add_argument('--archive', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True); p.add_argument('--team', required=True)
     p = sub.add_parser('mac'); p.add_argument('--archive', type=Path, required=True)
-    p.add_argument('--output', type=Path, default=Path('dist')); p.add_argument('--identity', required=True)
+    p.add_argument('--output', type=Path, default=Path('dist/macOS')); p.add_argument('--identity', required=True)
     p.add_argument('--notary-profile', required=True, help='Existing notarytool Keychain profile; never a password')
     p = sub.add_parser('verify-mac'); p.add_argument('--app', type=Path, required=True)
     args = parser.parse_args()

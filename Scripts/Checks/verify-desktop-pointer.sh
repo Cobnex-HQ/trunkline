@@ -1,7 +1,7 @@
 #!/bin/zsh
 # No streaming connection, screen capture, input event delivery, or OS permission prompts.
 set -euo pipefail
-cd "${0:A:h:h}"
+cd "${0:A:h:h:h}"
 source_root="${1:-.build/upstream/sunshine}"
 input_root="$source_root/third-party/libvirtualhid"
 [[ "$(git -C "$source_root" rev-parse HEAD)" == 63d35f702ee9e362e43263742981836ec0710384 ]]

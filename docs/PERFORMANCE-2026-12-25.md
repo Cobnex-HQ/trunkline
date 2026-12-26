@@ -24,7 +24,7 @@ Windows and Linux lack the mobile Mac controls and terminal workspace in the Kot
 
 The same headless Android emulator used software graphics and a loopback TLS fixture replaying 720p H.264 at 60 Hz. Each run polled SurfaceFlinger 20 times, roughly once per second, and divided unique new presentation timestamps by elapsed wall time. Intermediate playback builds were measured before the final JPEG-only changes. CPU contention and emulator scheduling varied. Two runs cannot establish a device speedup or rule out long stalls. The in-app counter counts decoder releases, which can exceed presentations. Run `python3 Scripts/measure-android-playback.py SERIAL` with adb on PATH during native video to repeat the sampling method.
 
-The Swift result is a microbenchmark. The Mac test used FFmpeg test patterns and 1,500 silent Opus packets. It cannot establish audible quality, end-to-end latency, sustained network FPS or physical device performance. Run `bash Scripts/test-mac-playback.sh` for the synthetic Mac renderer.
+The Swift result is a microbenchmark. The Mac test used FFmpeg test patterns and 1,500 silent Opus packets. It cannot establish audible quality, end-to-end latency, sustained network FPS or physical device performance. Run `bash Scripts/Checks/test-mac-playback.sh` for the synthetic Mac renderer.
 
 ## Changes and regressions
 
