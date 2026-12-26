@@ -716,8 +716,11 @@ class MainActivity : AppCompatActivity(), Viewer {
             val current=player
             val path=if(client?.udpActive==true) "Encrypted UDP" else if(client?.isolated==true) "Dedicated TLS" else "Shared TLS"
             val resolution=size?.let { "${it.first} × ${it.second}" } ?: "Waiting for video"
+            val sound = if (audio && current != null)
+                "\n${current.audioFramesWritten / 48000} s audio written · ${current.audioUnderruns} underruns"
+            else ""
             dialog().setTitle("Stream statistics")
-                .setMessage("$resolution\n$path\n${current?.videoCodec} · ${current?.audioCodec}\n${current?.fps ?: 0} rendered fps\n${current?.decodeMs ?: 0} ms last decode\n$latency ms round trip\n${current?.recoveries ?: 0} queue recoveries")
+                .setMessage("$resolution\n$path\n${current?.videoCodec} · ${current?.audioCodec}\n${current?.fps ?: 0} rendered fps\n${current?.decodeMs ?: 0} ms last decode\n$latency ms round trip\n${current?.recoveries ?: 0} queue recoveries$sound")
                 .setPositiveButton("Close",null).show()
         })
         if(native) actions.add("Quality" to {

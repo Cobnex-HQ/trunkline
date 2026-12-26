@@ -131,7 +131,11 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var encoder: VTCompressionSession?
     private var forceKey = true
     private var opus: OpaquePointer?
-    private var audioBuffer = Data()
+    // Used only by the serial audio queue. One Opus packet carries 20 ms.
+    private static let opusFrames = 960
+    private var pcmScratch = [Int16]()
+    private var encodedScratch = [UInt8]()
+    private var bufferedFrames = 0
     private let preferHEVC: Bool
     private let requestedFPS: Int?
     private let audioQueue = DispatchQueue(label: "trunkline.android.audio", qos: .userInitiated)
@@ -143,23 +147,45 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: kbps * 1000))
         }
     }
-    func sendAudio(_ pcm: Data) {
+    func sendAudio(left: UnsafePointer<Float>, right: UnsafePointer<Float>, stride: Int, frames: Int) {
+        guard (1...4096).contains(frames), stride == 1 || stride == 2 else { return }
+        func sample(_ v: Float) -> Int16 {
+            Int16(max(-1, min(1, v.isFinite ? v : 0)) * 32767)
+        }
+        func convert(_ destination: UnsafeMutablePointer<Int16>, start: Int, count: Int) {
+            for i in 0..<count {
+                let source = (start + i) * stride
+                destination[i * 2] = sample(left[source])
+                destination[i * 2 + 1] = sample(right[source])
+            }
+        }
         guard let opus else {
-            deliver(.audio(AudioPacket(samples: pcm, frameCount: pcm.count / 4)))
+            var data = Data(count: frames * 4)
+            data.withUnsafeMutableBytes { raw in
+                convert(raw.bindMemory(to: Int16.self).baseAddress!, start: 0, count: frames)
+            }
+            deliver(.audio(AudioPacket(samples: data, frameCount: frames)))
             return
         }
-        audioBuffer.append(pcm)
-        while audioBuffer.count >= 3840 {
-            var packet = [UInt8](repeating: 0, count: 1275)
-            let length = audioBuffer.withUnsafeBytes { raw in
-                opus_encode(opus, raw.bindMemory(to: Int16.self).baseAddress!, 960, &packet, 1275)
+        var offset = 0
+        while offset < frames {
+            let count = min(frames - offset, Self.opusFrames - bufferedFrames)
+            pcmScratch.withUnsafeMutableBufferPointer { buffer in
+                convert(buffer.baseAddress! + bufferedFrames * 2, start: offset, count: count)
             }
+            bufferedFrames += count
+            offset += count
+            guard bufferedFrames == Self.opusFrames else { continue }
+            let length = opus_encode(opus, pcmScratch, Int32(Self.opusFrames), &encodedScratch, 1275)
+            bufferedFrames = 0
             if length > 0 {
-                deliver(.opusAudio(Data(packet.prefix(Int(length)))))
+                // The wire packet outlives the next encode, so copy only the used bytes.
+                let data = encodedScratch.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: Int(length)) }
+                deliver(.opusAudio(data))
             } else {
-                deliver(.audio(AudioPacket(samples: Data(audioBuffer.prefix(3840)), frameCount: 960)))
+                let data = pcmScratch.withUnsafeBytes { Data($0) }
+                deliver(.audio(AudioPacket(samples: data, frameCount: Self.opusFrames)))
             }
-            audioBuffer.removeFirst(3840)
         }
     }
     private func frameRate(_ profile: StreamProfile) -> Int {
@@ -172,7 +198,11 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     init(display: CGDirectDisplayID, audio: Bool, compressAudio: Bool = false, fps: Int? = nil, hevc: Bool = false, deliver: @escaping @Sendable (WireMessage?) -> Void) {
         preferHEVC = hevc
         requestedFPS = fps
-        if audio && compressAudio { opus = TrunklineOpusEncoder() }
+        if audio && compressAudio, let encoder = TrunklineOpusEncoder() {
+            opus = encoder
+            pcmScratch = [Int16](repeating: 0, count: Self.opusFrames * 2)
+            encodedScratch = [UInt8](repeating: 0, count: 1275)
+        }
         self.display = display
         self.audio = audio
         self.deliver = deliver
@@ -263,18 +293,9 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 let n = sample.numSamples
                 guard buffers.count == 2 || buffers.count == 1,
                       buffers.allSatisfy({ $0.mData != nil && Int($0.mDataByteSize) >= n*8/buffers.count }) else { return }
-                var data = Data(count:n*4)
-                data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-                    let pcm = raw.bindMemory(to:Int16.self)
-                    for c in 0..<2 {
-                        let source = buffers[c % buffers.count].mData!.assumingMemoryBound(to: Float.self)
-                        for i in 0..<n {
-                            let v = source[buffers.count == 2 ? i : 2*i+c]
-                            pcm[2*i+c] = Int16(max(-1,min(1,v.isFinite ? v : 0))*32767)
-                        }
-                    }
-                }
-                sendAudio(data)
+                let left = buffers[0].mData!.assumingMemoryBound(to: Float.self)
+                let right = buffers.count == 1 ? left + 1 : buffers[1].mData!.assumingMemoryBound(to: Float.self)
+                sendAudio(left: left, right: right, stride: buffers.count == 1 ? 2 : 1, frames: n)
             }
             return
         }

@@ -5,6 +5,21 @@ import java.util.concurrent.TimeUnit
 import kotlin.test.*
 
 class MediaPipelineTest {
+    @Test fun audioRecoveryIsRateLimitedAndDoesNotWaitForeverForAnotherPacket() {
+        val heard = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val pipeline = MediaPipeline(video = {}, audio = { heard.countDown() }, refresh = {},
+            releaseVideo = {}, releaseAudio = { released.countDown() })
+        try {
+            assertTrue(pipeline.reserveAudio(0))
+            assertFalse(pipeline.reserveAudio(999_999_999))
+            assertTrue(pipeline.reserveAudio(1_000_000_000))
+            pipeline.offer(Sound(byteArrayOf(1), opus = true))
+            assertTrue(heard.await(1, TimeUnit.SECONDS))
+        } finally { pipeline.close() }
+        assertTrue(released.await(1, TimeUnit.SECONDS))
+    }
+
     @Test fun stalledVideoDoesNotBlockAudioOrReplayBrokenGop() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

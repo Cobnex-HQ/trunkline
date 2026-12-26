@@ -17,6 +17,21 @@ class MediaPipeline(
         private val queue = ArrayDeque<T>()
         private var bytes = 0
         private var closed = false
+        private var targetBytes = 0
+
+        fun prime(target: Int) = synchronized(lock) { targetBytes = target }
+
+        // The timed wait releases the queue lock. Producers and the video worker
+        // keep running, and stop() wakes the audio worker immediately.
+        private fun awaitReserve() {
+            val deadline = System.nanoTime() + 40_000_000L
+            while (!closed && bytes < targetBytes) {
+                val left = deadline - System.nanoTime()
+                if (left <= 0) break
+                lock.wait(left / 1_000_000L, (left % 1_000_000L).toInt())
+            }
+            targetBytes = 0
+        }
 
         init {
             thread(name = "Trunkline $name", isDaemon = true) {
@@ -24,6 +39,7 @@ class MediaPipeline(
                     while (true) {
                         val item = synchronized(lock) {
                             while (queue.isEmpty() && !closed) lock.wait()
+                            if (!closed && targetBytes > 0) awaitReserve()
                             if (closed) return@thread
                             queue.removeFirst().also {
                                 bytes -= size(it)
@@ -68,6 +84,17 @@ class MediaPipeline(
 
     private val pictures = Lane("video", video, releaseVideo, { it.data.size })
     private val samples = Lane("audio", audio, releaseAudio, { if(it.opus) 3840 else it.data.size })
+    // One extra 20 ms packet of headroom after the sink runs dry. Ignore
+    // repeated reports during the same stall to avoid accumulating delay.
+    private var lastReserve: Long? = null
+    internal fun reserveAudio(now: Long): Boolean {
+        if (lastReserve?.let { now - it < 1_000_000_000L } == true) return false
+        lastReserve = now
+        samples.prime(2 * 3840)
+        return true
+    }
+    fun audioUnderrun() { reserveAudio(System.nanoTime()) }
+
     private var recovering = false
     private var requestedAt = 0L
     @Volatile var recoveries = 0

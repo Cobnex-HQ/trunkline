@@ -55,6 +55,9 @@ static void audioDecode(char *data, int length) { @autoreleasepool { [active aud
     AVAudioPlayerNode *_player;
     AVAudioFormat *_audioFormat;
     int _queuedAudioFrames;
+    NSMutableArray<AVAudioPCMBuffer *> *_audioPool;
+    NSUInteger _audioBufferAllocations;
+    NSUInteger _audioBuffersScheduled;
 }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -326,6 +329,12 @@ static void audioDecode(char *data, int length) { @autoreleasepool { [active aud
     [_audioEngine connect:_player to:_audioEngine.mainMixerNode format:_audioFormat];
     NSError *failure;
     if (![_audioEngine startAndReturnError:&failure]) { [self audioCleanup]; return -1; }
+    @synchronized(self) {
+        _audioPool = [NSMutableArray arrayWithCapacity:12];
+        _queuedAudioFrames = 0;
+        _audioBufferAllocations = 0;
+        _audioBuffersScheduled = 0;
+    }
     [_player play];
     return 0;
 }
@@ -334,13 +343,52 @@ static void audioDecode(char *data, int length) { @autoreleasepool { [active aud
     float pcm[5760*2];
     int frames = opus_multistream_decode_float(_opus, (unsigned char *)bytes, length, pcm, 5760, 0);
     if (frames <= 0) return;
-    @synchronized(self) { if (_queuedAudioFrames > 2400) return; _queuedAudioFrames += frames; }
-    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_audioFormat frameCapacity:frames];
+    AVAudioPCMBuffer *buffer = nil;
+    NSMutableArray<AVAudioPCMBuffer *> *pool;
+    @synchronized(self) {
+        if (!_audioPool || _queuedAudioFrames > 2400) return;
+        pool = _audioPool;
+        if (pool.lastObject.frameCapacity >= frames) {
+            buffer = pool.lastObject;
+            [pool removeLastObject];
+        }
+    }
+    if (!buffer) {
+        // Normal 5–20 ms packets share buffers. Larger packets use temporary storage.
+        buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_audioFormat frameCapacity:MAX(frames, 960)];
+        if (!buffer) return;
+        _audioBufferAllocations++;
+    }
     buffer.frameLength = frames;
-    for (int i=0; i<frames; i++) { buffer.floatChannelData[0][i] = pcm[i*2]; buffer.floatChannelData[1][i] = pcm[i*2+1]; }
-    [_player scheduleBuffer:buffer completionHandler:^{ @synchronized(self) { self->_queuedAudioFrames -= frames; } }];
+    float *left = buffer.floatChannelData[0], *right = buffer.floatChannelData[1];
+    for (int i = 0; i < frames; i++) {
+        left[i] = pcm[i*2];
+        right[i] = pcm[i*2+1];
+    }
+    @synchronized(self) {
+        if (_audioPool != pool) return;
+        _queuedAudioFrames += frames;
+        _audioBuffersScheduled++;
+    }
+    // Reuse only after the player consumed the data. A completion from an
+    // earlier stream must never change the new stream's depth or storage.
+    __weak MacDesktopEngine *weakSelf = self;
+    [_player scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataConsumed
+          completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
+        MacDesktopEngine *engine = weakSelf;
+        if (!engine) return;
+        @synchronized(engine) {
+            if (engine->_audioPool != pool) return;
+            engine->_queuedAudioFrames -= frames;
+            if (buffer.frameCapacity == 960 && pool.count < 12) [pool addObject:buffer];
+        }
+    }];
 }
 - (void)audioCleanup {
+    @synchronized(self) {
+        _audioPool = nil;
+        _queuedAudioFrames = 0;
+    }
     [_player stop]; [_audioEngine stop];
     _player = nil; _audioEngine = nil;
     if (_opus) { opus_multistream_decoder_destroy(_opus); _opus = NULL; }

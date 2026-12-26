@@ -34,6 +34,10 @@ class Playback(private val surface: Surface, private val audioEnabled:Boolean, p
         private set
     @Volatile var audioCodec="Off"
         private set
+    @Volatile var audioFramesWritten = 0L
+        private set
+    @Volatile var audioUnderruns = 0
+        private set
     @Volatile var decodeMs=0L
         private set
     private var lastRefresh=0L
@@ -45,7 +49,7 @@ class Playback(private val surface: Surface, private val audioEnabled:Boolean, p
             refresh()
         }
     }
-    private val pipeline=MediaPipeline(
+    private val pipeline: MediaPipeline = MediaPipeline(
         video={ pic -> withVideo { decode(pic) } }, audio=::play, refresh=refresh,
         releaseVideo={
             val old=codec
@@ -73,23 +77,39 @@ class Playback(private val surface: Surface, private val audioEnabled:Boolean, p
     private fun play(frame:Sound) {
         if(muted || closed) return
         try {
+            if (speaker == null) runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            }
             val audio=speaker ?: AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA).build()).setAudioFormat(AudioFormat.Builder()
                 .setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setBufferSizeInBytes(maxOf(16384,AudioTrack.getMinBufferSize(48000,12,2)))
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build().also { speaker=it; it.play() }
-            fun write(bytes:ByteArray) {
-                var offset=0
-                while(!closed && offset<bytes.size) {
-                    val written=audio.write(bytes,offset,bytes.size-offset,AudioTrack.WRITE_BLOCKING)
-                    check(written>0)
-                    offset+=written
+            if (frame.opus) {
+                val decoder = opus ?: OpusPlayback { pcm ->
+                    while (!closed && pcm.hasRemaining()) {
+                        // AudioTrack advances the ByteBuffer position on every successful write.
+                        val written = audio.write(pcm, pcm.remaining(), AudioTrack.WRITE_BLOCKING)
+                        check(written > 0)
+                        audioFramesWritten += written / 4
+                    }
+                }.also { opus = it }
+                decoder.play(frame.data)
+                audioCodec = "Opus"
+            } else {
+                var offset = 0
+                while (!closed && offset < frame.data.size) {
+                    val written = audio.write(frame.data, offset, frame.data.size - offset, AudioTrack.WRITE_BLOCKING)
+                    check(written > 0)
+                    offset += written
+                    audioFramesWritten += written / 4
                 }
+                audioCodec = "PCM"
             }
-            audioCodec=if(frame.opus) "Opus" else "PCM"
-            if(frame.opus) (opus ?: OpusPlayback().also { opus=it }).play(frame.data,::write)
-            else write(frame.data)
+            val count = audio.underrunCount
+            if (count > audioUnderruns) pipeline.audioUnderrun()
+            audioUnderruns = count
         } catch (_:Exception) {
             muted=true
             if(!closed) problem("Audio unavailable")

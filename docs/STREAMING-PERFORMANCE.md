@@ -100,3 +100,15 @@ clang -O3 Tests/Native/AnnexBCheck.c -o .build/annex-bench
 .build/annex-bench /path/to/fixture.h264
 bash Scripts/Checks/test-mac-playback.sh 120 30
 ```
+
+## Audio buffer reuse
+
+The Mac host converts interleaved or planar 48 kHz stereo input directly into reusable 960-frame Opus input storage. The encoder copies only the output bytes used by the packet. Tests verify identical compressed output for aligned packets and uneven capture chunks, plus stereo channel order and handling of clipped or non-finite PCM samples.
+
+The Mac viewer returns buffers to a per-session pool when AVAudioPlayerNode reports that it consumed the data. The pool holds at most twelve 960-frame buffers. Larger packets use temporary buffers. A completion from a closed session cannot decrement the next session's queue. In the 30-second synthetic 120 FPS run, the viewer scheduled 1,500 silent packets using three AVAudioPCMBuffer allocations. The previous implementation allocated one per scheduled packet. The queue peaked at 2,880 frames per channel, drained at the end, and the renderer reported zero rejections or drops across 3,600 video frames.
+
+On Android, Opus output goes directly from the MediaCodec buffer to AudioTrack on the audio worker. At 48 kHz stereo with 16-bit samples this removes 192,000 bytes of intermediate PCM array copies per second of decoded audio. With sound enabled, **Stream statistics** shows the duration accepted by AudioTrack and its cumulative underrun count for the current player. These counters cannot measure audible quality or audio/video synchronization.
+
+The Android audio worker requests audio scheduling priority. After AudioTrack reports a new underrun, the worker can gather up to 40 ms of PCM-equivalent samples before resuming, with a 40 ms timeout and a one-second cooldown. Video does not wait for this reserve. Recovery can add a short pause when packets are late.
+
+The local Android emulator replayed 720p H.264 and silent Opus over dedicated TLS. The direct-buffer version without the priority and recovery changes reported 83 underruns over 22 seconds written, then 33 over 18 seconds after muting and enabling sound again. With both changes enabled it reported 24 over 26 seconds and 7 over 17 seconds respectively. The runs had different host loads and durations. These are diagnostic observations from a software emulator with audio output disabled, not a controlled measurement of physical sound or proof of synchronized playback.

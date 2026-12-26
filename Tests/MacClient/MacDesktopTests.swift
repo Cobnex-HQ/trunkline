@@ -1,4 +1,5 @@
 import XCTest
+import os
 import CryptoKit
 import AppKit
 import Network
@@ -97,8 +98,55 @@ final class MacDesktopTests: XCTestCase {
             XCTAssertTrue((1...1275).contains(data.count))
             packets.fulfill()
         }
-        stream.sendAudio(Data(count: 1024))
-        stream.sendAudio(Data(count: 6656))
+        let silence = [Float](repeating: 0, count: 1664)
+        stream.sendAudio(left: silence, right: silence, stride: 1, frames: 256)
+        stream.sendAudio(left: silence, right: silence, stride: 1, frames: 1664)
+        wait(for: [packets], timeout: 1)
+    }
+
+    func testOpusPacketsAreIndependentOfCaptureBoundaries() {
+        let left = (0..<4800).map { Float($0 % 97) / 97 - 0.5 }
+        let right = (0..<4800).map { Float($0 % 53) / 53 - 0.5 }
+        func encode(_ chunks: [Int]) -> [Data] {
+            let packets = OSAllocatedUnfairLock(initialState: [Data]())
+            let stream = PortableStream(display: 0, audio: true, compressAudio: true) { message in
+                guard case .opusAudio(let packet) = message else { return XCTFail("Expected Opus") }
+                packets.withLock { $0.append(packet) }
+            }
+            left.withUnsafeBufferPointer { l in
+                right.withUnsafeBufferPointer { r in
+                    var offset = 0
+                    for count in chunks {
+                        stream.sendAudio(left: l.baseAddress! + offset, right: r.baseAddress! + offset,
+                                         stride: 1, frames: count)
+                        offset += count
+                    }
+                }
+            }
+            return packets.withLock { $0 }
+        }
+        let aligned = encode(Array(repeating: 960, count: 5))
+        XCTAssertEqual(aligned.count, 5)
+        XCTAssertNotEqual(aligned.first, aligned.last)
+        XCTAssertEqual(encode([256, 4096, 448]), aligned)
+        XCTAssertEqual(encode([959, 1, 1, 959, 2880]), aligned)
+    }
+
+    func testPortableAudioPreservesStereoAndClipsInvalidSamples() {
+        let packets = expectation(description: "Planar and interleaved PCM")
+        packets.expectedFulfillmentCount = 2
+        let expected: [Int16] = [32767, -32767, 0, 0, 16383, -16383]
+        let stream = PortableStream(display: 0, audio: true) { message in
+            guard case .audio(let packet) = message else { return XCTFail("Expected PCM") }
+            XCTAssertEqual(packet.frameCount, 3)
+            XCTAssertEqual(packet.samples, expected.withUnsafeBytes { Data($0) })
+            packets.fulfill()
+        }
+        stream.sendAudio(left: [2, .nan, 0.5], right: [-2, .infinity, -0.5], stride: 1, frames: 3)
+        let stereo: [Float] = [2, -2, .nan, .infinity, 0.5, -0.5]
+        stereo.withUnsafeBufferPointer { ptr in
+            stream.sendAudio(left: ptr.baseAddress!, right: ptr.baseAddress! + 1, stride: 2, frames: 3)
+        }
         wait(for: [packets], timeout: 1)
     }
 

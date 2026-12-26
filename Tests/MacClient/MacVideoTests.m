@@ -194,6 +194,11 @@ static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags 
     @synchronized(engine) {
         XCTAssertEqual([[engine valueForKey:@"queuedAudioFrames"] intValue],0);
     }
+    NSUInteger allocations = [[engine valueForKey:@"audioBufferAllocations"] unsignedIntegerValue];
+    NSUInteger scheduled = [[engine valueForKey:@"audioBuffersScheduled"] unsignedIntegerValue];
+    NSLog(@"Audio buffers scheduled=%lu allocated=%lu", (unsigned long)scheduled, (unsigned long)allocations);
+    XCTAssertLessThanOrEqual(allocations, 3u);
+    XCTAssertGreaterThanOrEqual(scheduled, audio * 99 / 100);
     [engine audioCleanup];
     XCTAssertGreaterThan(peak,0);
     XCTAssertEqual(rejected,0);

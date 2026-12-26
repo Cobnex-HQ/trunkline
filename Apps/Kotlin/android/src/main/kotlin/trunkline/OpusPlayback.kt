@@ -6,7 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** The audio worker owns both the decoder and the blocking PCM sink. */
-class OpusPlayback : AutoCloseable {
+class OpusPlayback(private val output: (ByteBuffer) -> Unit) : AutoCloseable {
     private val decoder = MediaCodec.createDecoderByType("audio/opus")
     private val info = MediaCodec.BufferInfo()
     private var pts = 0L
@@ -28,7 +28,7 @@ class OpusPlayback : AutoCloseable {
         }
     }
 
-    fun play(packet:ByteArray, output:(ByteArray)->Unit) {
+    fun play(packet: ByteArray) {
         val index=decoder.dequeueInputBuffer(10000)
         if(index>=0) {
             decoder.getInputBuffer(index)!!.apply { clear(); put(packet) }
@@ -40,10 +40,11 @@ class OpusPlayback : AutoCloseable {
             val i=decoder.dequeueOutputBuffer(info,wait)
             if(i==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
             if(i<0) return
-            val pcm=try {
-                ByteArray(info.size).also { decoder.getOutputBuffer(i)!!.get(it) }
-            } finally { decoder.releaseOutputBuffer(i,false) }
-            output(pcm)
+            // Both decoder and sink live on the audio worker. Keep the codec
+            // buffer valid until the sink has consumed all its PCM, even on short writes.
+            try {
+                if (info.size > 0) output(checkNotNull(decoder.getOutputBuffer(i)))
+            } finally { decoder.releaseOutputBuffer(i, false) }
             wait=0L
         }
     }
