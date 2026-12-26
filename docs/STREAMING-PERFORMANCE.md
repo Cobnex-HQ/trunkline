@@ -33,3 +33,22 @@ On Android, connect to an updated Mac and choose **Try encrypted UDP** in deskto
 The authenticated control connection carries a fresh AES-256-GCM key per stream. The host sends encrypted probes only to the control peer's address. It keeps using TLS for media until the client proves receipt over the authenticated control connection. Each datagram is at most 1200 bytes including a 12-byte random nonce and 16-byte tag. A zero sequence identifies a challenge. Video uses even sequence numbers starting at two and audio uses odd numbers starting at one. Each track retains one partial frame. A missing video reference triggers a keyframe request. Missing probe replies or a stopped receiver restore the TLS path. This requires a direct LAN or private VPN route that permits UDP between the two devices. No router changes are required.
 
 Run `Scripts/Checks/test-udp-playback.sh` with the same Java and Android environment as the Kotlin build. It passes a temporary test key via a private directory and checks the Swift sender against the Kotlin receiver on loopback. The generated video is for packet assembly only. Separately, `Scripts/Checks/test-mac-playback.sh` exercises real video decoding and silent Opus playback. The 30-second Mac check processed 1800 H.264 frames with zero reported drops, zero rejections and 1500 audio packets. This measures local playback only.
+
+## Follow-up measurements
+
+With encrypted UDP disabled, the same local Android fixture compared two ways to present decoded output. Waiting for Choreographer on the codec thread reduced throughput, so the app retains immediate presentation with coalescing of obsolete decoded output.
+
+| Presentation | FPS by run | p95 intervals (ms) | Longest gaps (ms) |
+| --- | --- | --- | --- |
+| Wait for display callback | 35.34, 29.67 | 50.60, 56.70 | 716, 997 |
+| Immediate | 46.20, 42.56 | 42.70, 39.77 | 91, 854 |
+
+The display callback ran first, followed by immediate presentation on the same emulator. This is a small sample with variable host load. It cannot establish a sustained physical device rate.
+
+The encrypted UDP interoperability test received 60 fragmented synthetic video frames and 50 Opus packets. It confirmed that invalid challenge responses never enabled the route and that missing confirmations switched it off. The receiver tests also cover reordering, duplicate fragments, corrupted packets, size limits, audio independence and missing video references.
+
+A separate iPhone simulator check held local discovery open for five seconds and dropped the first resume handshake. The old client timed out waiting for the third authentication. The updated client retried in 0.52–0.58 seconds across five runs. The change applies only to the first interrupted resume on a local connection with no alternative channel or Away setup pending.
+
+For Mac playback, the optional arguments to `Scripts/Checks/test-mac-playback.sh` are frame rate (60, 90 or 120) and duration in seconds (30, 60 or 120). With no arguments it runs the original 60 FPS, 30-second check.
+
+The 120 FPS, 30-second Mac run measured 3,600 of 3,600 submitted frames, zero dropped or rejected, and 1,500 silent Opus packets. The peak queued audio was 2,880 samples per channel (60 ms at 48 kHz), and the queue drained. These are renderer metrics, not physical display scanout or audible lip-sync measurements.

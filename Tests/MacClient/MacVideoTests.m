@@ -131,17 +131,25 @@ static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags 
     XCTAssertNotEqual(engine.displayLayer.sampleBufferRenderer.status,AVQueuedSampleBufferRenderingStatusFailed);
 }
 // Feed Annex B H.264 with access-unit delimiters. Never capture the user's screen or microphone.
-- (void)testSyntheticPlaybackAt60Hz {
+- (void)testSyntheticPlaybackAtRequestedRate {
     NSString *path = NSProcessInfo.processInfo.environment[@"TRUNKLINE_SYNTHETIC_PATH"];
-    XCTSkipIf(!path.length, @"Set TEST_RUNNER_TRUNKLINE_SYNTHETIC_PATH to the 30-second H.264 fixture");
+    XCTSkipIf(!path.length, @"Set TEST_RUNNER_TRUNKLINE_SYNTHETIC_PATH to the H.264 fixture");
+    NSDictionary *environment = NSProcessInfo.processInfo.environment;
+    int fps = [environment[@"TRUNKLINE_SYNTHETIC_FPS"] intValue] ?: 60;
+    int seconds = [environment[@"TRUNKLINE_SYNTHETIC_SECONDS"] intValue] ?: 30;
+    if ((fps != 60 && fps != 90 && fps != 120) || (seconds != 30 && seconds != 60 && seconds != 120)) {
+        XCTFail(@"Unsupported synthetic playback configuration");
+        return;
+    }
+    int frameCount = fps * seconds;
     NSData *data = [NSData dataWithContentsOfFile:path];
     const uint8_t *bytes = data.bytes;
     NSMutableArray<NSNumber *> *offsets = [NSMutableArray new];
     for (NSUInteger i=0; i+5<data.length; i++) {
         if (!memcmp(bytes+i, (uint8_t[]){0,0,0,1,9}, 5)) [offsets addObject:@(i)];
     }
-    XCTAssertEqual(offsets.count, 1800u);
-    if (offsets.count != 1800) return;
+    XCTAssertEqual(offsets.count, (NSUInteger)frameCount);
+    if (offsets.count != frameCount) return;
     [offsets addObject:@(data.length)];
     MacDesktopEngine *engine = [MacDesktopEngine new];
     OPUS_MULTISTREAM_CONFIGURATION config = {.sampleRate=48000,.channelCount=2,.streams=1,.coupledStreams=1,.mapping={0,1}};
@@ -152,10 +160,10 @@ static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags 
     char silence[] = {(char)0xfc,(char)0xff,(char)0xfe};
     int audio = 0, rejected = 0, peak = 0;
     double start = CACurrentMediaTime();
-    for (int i=0; i<1800; i++) @autoreleasepool {
-        double delay = start + i/60.0 - CACurrentMediaTime();
+    for (int i=0; i<frameCount; i++) @autoreleasepool {
+        double delay = start + i/(double)fps - CACurrentMediaTime();
         if (delay>0) [NSThread sleepForTimeInterval:delay];
-        while (audio*60 <= i*50) {
+        while (audio*fps <= i*50) {
             [engine audioPacket:silence length:sizeof(silence)];
             audio++;
             @synchronized(engine) {
@@ -175,14 +183,15 @@ static void encoded(void *ref, void *source, OSStatus status, VTEncodeInfoFlags 
     [engine audioCleanup];
     XCTAssertGreaterThan(peak,0);
     XCTAssertEqual(rejected,0);
-    XCTAssertLessThan(elapsed,30.5);
+    XCTAssertEqual(audio, seconds * 50);
+    XCTAssertLessThan(elapsed, seconds + 0.5);
     XCTAssertTrue(engine.displayLayer.readyForDisplay);
     XCTestExpectation *metrics = [self expectationWithDescription:@"Renderer metrics"];
     [engine.displayLayer.sampleBufferRenderer loadVideoPerformanceMetricsWithCompletionHandler:^(AVVideoPerformanceMetrics *stats) {
         NSLog(@"Synthetic playback %.3fs submitted=%llu rejected=%d measured=%ld dropped=%ld packets=%d peak=%d",elapsed,engine.submittedVideoFrames,rejected,(long)stats.totalNumberOfFrames,(long)stats.numberOfDroppedFrames,audio,peak);
         XCTAssertNotNil(stats);
-        XCTAssertEqual(stats.totalNumberOfFrames,1800);
-        XCTAssertLessThanOrEqual(stats.numberOfDroppedFrames,18); // At most 1% on a busy Mac.
+        XCTAssertEqual(stats.totalNumberOfFrames,frameCount);
+        XCTAssertLessThanOrEqual(stats.numberOfDroppedFrames,frameCount / 100); // At most 1% on a busy Mac.
         [metrics fulfill];
     }];
     [self waitForExpectations:@[metrics] timeout:5];
