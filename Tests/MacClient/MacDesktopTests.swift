@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import AppKit
 import Network
 import VideoToolbox
@@ -7,6 +8,30 @@ import TrunklineCore
 
 @MainActor
 final class MacDesktopTests: XCTestCase {
+    func testDatagramSealingPreservesPayloadAcrossBoundaries() throws {
+        let key = SymmetricKey(size: .bits256)
+        for size in [1, 384, 1159, 1160, 1161, 2320, 2321, 131072] {
+            let payload = Data((0..<size).map { UInt8(truncatingIfNeeded: $0) })
+            let packet = Data([0, 0, 0, 0]) + payload
+            let count = (size + 1159) / 1160
+            var datagrams = [Data]()
+            try MediaDatagrams.seal(packet, sequence: 0x0102030405060708, key: key) { data, last in
+                datagrams.append(data)
+                XCTAssertEqual(last, datagrams.count == count)
+                XCTAssertLessThanOrEqual(data.count, 1200)
+            }
+            XCTAssertEqual(datagrams.count, count)
+            var restored = Data()
+            for (index, data) in datagrams.enumerated() {
+                let box = try AES.GCM.SealedBox(combined: data)
+                let part = try AES.GCM.open(box, using: key)
+                XCTAssertEqual(Array(part.prefix(12)), [1,2,3,4,5,6,7,8,0,UInt8(index),0,UInt8(count)])
+                restored.append(part.dropFirst(12))
+            }
+            XCTAssertEqual(restored, payload)
+        }
+    }
+
     func testKotlinUDPPlayback() async throws {
         guard let path = ProcessInfo.processInfo.environment["TRUNKLINE_UDP_FIXTURE"] else {
             throw XCTSkip("Run Scripts/Checks/test-udp-playback.sh for Kotlin interoperability")

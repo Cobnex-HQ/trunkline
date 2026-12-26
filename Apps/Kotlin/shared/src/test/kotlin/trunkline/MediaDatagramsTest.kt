@@ -34,6 +34,31 @@ class MediaDatagramsTest {
         assertNull(frames.accept(second))
     }
 
+    @Test fun adjacentVideoFramesCanOverlapWithoutLosingAReference() {
+        val frames = DatagramFrames { fail("Reordering should not require an IDR") }
+        fun parts(id: Long, source: ByteArray): List<ByteArray> {
+            val body = source.copyOf(1300)
+            ByteBuffer.wrap(body).putInt(11, body.size - 15)
+            return listOf(fragment(id,0,2,body.copyOf(1160)), fragment(id,1,2,body.copyOfRange(1160,body.size)))
+        }
+        val first = parts(2, keyframe)
+        val next = parts(4, delta)
+        assertNull(frames.accept(first[0]))
+        assertNull(frames.accept(next[0]))
+        assertTrue((frames.accept(first[1]) as Picture).key)
+        assertFalse((frames.accept(next[1]) as Picture).key)
+        assertNull(frames.accept(first[1]))
+        assertNull(frames.accept(next[0]))
+    }
+
+    @Test fun newerKeyframeWinsWithoutWaitingForAnIncompleteOlderFrame() {
+        val frames = DatagramFrames { fail("New IDR should supersede missing data") }
+        assertNull(frames.accept(fragment(2,0,2,ByteArray(1160))))
+        assertTrue((frames.accept(fragment(4,0,1,keyframe)) as Picture).key)
+        assertNull(frames.accept(fragment(2,1,2,byteArrayOf(1))))
+        assertFalse((frames.accept(fragment(6,0,1,delta)) as Picture).key)
+    }
+
     @Test fun lossRequestsOneReferenceAndRejectsOversizeFrames() {
         var requests = 0
         val frames = DatagramFrames { requests++ }

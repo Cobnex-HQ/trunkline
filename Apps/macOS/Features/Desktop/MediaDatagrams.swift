@@ -64,6 +64,38 @@ final class MediaDatagrams {
         if active { active = false; onChange?() }
     }
 
+    // Reuse the plaintext buffer for all fragments in a frame. CryptoKit
+    // produces independent sealed packets and generates a nonce for each one.
+    nonisolated static func seal(_ packet: Data, sequence: UInt64, key: SymmetricKey,
+                                 emit: (Data, Bool) -> Void) throws {
+        guard packet.count > 4, packet.count - 4 <= PacketCodec.maximumSize else {
+            throw MacPhoneError.invalidPacket
+        }
+        let capacity = 1160
+        let header = 12
+        let count = (packet.count - 4 + capacity - 1) / capacity
+        var fragment = Data(count: header + min(capacity, packet.count - 4))
+        fragment.withUnsafeMutableBytes { raw in
+            raw.storeBytes(of: sequence.bigEndian, as: UInt64.self)
+            raw.storeBytes(of: UInt16(count).bigEndian, toByteOffset: 10, as: UInt16.self)
+        }
+        try packet.withUnsafeBytes { source in
+            for index in 0..<count {
+                let offset = 4 + index * capacity
+                let size = min(capacity, source.count - offset)
+                if size < capacity && index > 0 { fragment.count = header + size }
+                fragment.withUnsafeMutableBytes { raw in
+                    raw.storeBytes(of: UInt16(index).bigEndian, toByteOffset: 8, as: UInt16.self)
+                    raw.baseAddress!.advanced(by: header).copyMemory(from: source.baseAddress!.advanced(by: offset), byteCount: size)
+                }
+                guard let sealed = try AES.GCM.seal(fragment, using: key).combined else {
+                    throw MacPhoneError.invalidPacket
+                }
+                emit(sealed, index + 1 == count)
+            }
+        }
+    }
+
     // Even IDs are video, odd IDs are audio. Sequence zero is reserved for probes.
     // Each fragment fits in a 1200-byte datagram including the GCM nonce and tag.
     func send(_ media: EncodedMedia, video: Bool) {
@@ -72,19 +104,8 @@ final class MediaDatagrams {
         if video { videoSequence += 2 } else { audioSequence += 2 }
         pending += 1
         worker.async { [weak self, connection, key] in
-            let body = media.packet.dropFirst(4)
-            let count = (body.count + 1159) / 1160
             do {
-                for index in 0..<count {
-                    var fragment = Data()
-                    withUnsafeBytes(of: sequence.bigEndian) { fragment.append(contentsOf: $0) }
-                    withUnsafeBytes(of: UInt16(index).bigEndian) { fragment.append(contentsOf: $0) }
-                    withUnsafeBytes(of: UInt16(count).bigEndian) { fragment.append(contentsOf: $0) }
-                    fragment.append(body.dropFirst(index * 1160).prefix(1160))
-                    guard let packet = try AES.GCM.seal(fragment, using: key).combined else {
-                        throw MacPhoneError.invalidPacket
-                    }
-                    let last = index + 1 == count
+                try Self.seal(media.packet, sequence: sequence, key: key) { packet, last in
                     connection.send(content: packet, completion: .contentProcessed { [weak self] error in
                         if last || error != nil {
                             Task { @MainActor [weak self] in

@@ -13,14 +13,16 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
-/** A single bounded assembly per track. A missing video reference requires a fresh IDR. */
+/** Two adjacent video assemblies tolerate interleaving without delaying completed frames.
+ * Audio stays independent and a missing video reference still requires a fresh IDR. */
 internal class DatagramFrames(private val refresh: () -> Unit) {
     private class Track {
         var sequence = -1L
         var parts = arrayOfNulls<ByteArray>(0)
         var received = 0
     }
-    private val video = Track()
+    private var video = Track()
+    private var previous = Track()
     private val audio = Track()
     private var lastVideo = 0L
     private var waiting = true
@@ -31,14 +33,28 @@ internal class DatagramFrames(private val refresh: () -> Unit) {
         val sequence = b.long
         require(sequence > 0)
         val picture = sequence % 2 == 0L
-        val track = if (picture) video else audio
-        if (sequence < track.sequence) return null
+        if (picture && (sequence <= lastVideo || sequence < video.sequence - 2)) return null
+        if (!picture && sequence < audio.sequence) return null
         val index = b.short.toInt()
         val count = b.short.toInt()
         val bound = if (picture) LIMIT else 16387
         require(count in 1..((bound + 1159) / 1160) && index in 0 until count)
         require(b.remaining() in 1..1160 && (index == count - 1 || b.remaining() == 1160))
         require(index * 1160 + b.remaining() <= bound)
+        val track = when {
+            !picture -> audio
+            sequence == video.sequence -> video
+            sequence < video.sequence -> previous
+            else -> {
+                // Recycle the older slot. A gap of more than one frame
+                // invalidates both incomplete assemblies.
+                val spare = previous
+                previous = video
+                video = spare
+                if (sequence - 2 != previous.sequence) previous.parts = emptyArray()
+                video
+            }
+        }
         if (sequence != track.sequence) {
             track.sequence = sequence
             track.parts = arrayOfNulls(count)
@@ -57,6 +73,7 @@ internal class DatagramFrames(private val refresh: () -> Unit) {
         val frame = Media.parse(body)
         if (!picture) return frame as Sound
         require(frame is Picture)
+        if (track === video) previous.parts = emptyArray()
         if (lastVideo + 2 != sequence) waiting = true
         lastVideo = sequence
         if (frame.key) {
