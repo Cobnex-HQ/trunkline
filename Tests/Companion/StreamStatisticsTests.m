@@ -19,9 +19,35 @@
 - (NSString *)getActiveCodecName { return @"HEVC"; }
 @end
 
+extern CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t *bytes, size_t length);
+
 @interface StreamStatisticsTests : XCTestCase
 @end
 @implementation StreamStatisticsTests
+- (void)testMixedAndFourByteAnnexBFrames {
+    uint8_t four[] = {0,0,0,1,0x65,42,0,0,0,1,0x41};
+    uint8_t mixed[] = {0,0,1,0x65,42,0,0,0,1,0x41};
+    uint8_t broken[] = {0,0,1,0,0,1,0x41};
+    uint8_t expected[] = {0,0,0,2,0x65,42,0,0,0,1,0x41};
+    for (int i=0; i<3; i++) {
+        size_t size = i==0 ? sizeof(four) : (i==1 ? sizeof(mixed) : sizeof(broken));
+        uint8_t *data = i==0 ? four : (i==1 ? mixed : broken);
+        CMBlockBufferRef source = NULL;
+        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(NULL,data,size,kCFAllocatorNull,NULL,0,size,0,&source),noErr);
+        CMBlockBufferRef result = TrunklineConvertAnnexB(source,data,size);
+        if (i==2) XCTAssertTrue(result == NULL);
+        else if (result) {
+            uint8_t actual[sizeof(expected)];
+            XCTAssertEqual(CMBlockBufferGetDataLength(result),sizeof(expected));
+            XCTAssertEqual(CMBlockBufferCopyDataBytes(result,0,sizeof(actual),actual),noErr);
+            XCTAssertEqual(memcmp(expected,actual,sizeof(expected)),0);
+            XCTAssertEqual(result==source,i==0);
+        } else XCTFail("Expected a converted frame");
+        if (result) CFRelease(result);
+        CFRelease(source);
+    }
+}
+
 - (void)testDesktopLaunchRequestsH264EvenWhenTheHostAdvertisesHEVC {
     NSObject *host = [NSClassFromString(@"TemporaryHost") new];
     XCTAssertNotNil(host);

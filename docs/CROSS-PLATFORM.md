@@ -5,7 +5,7 @@
 | Goal | How to connect | What to expect |
 | --- | --- | --- |
 | Check a screen or exchange files | Use a Trunkline pairing link and passcode | Pinned TLS, lightweight JPEG preview, optional left clicks, host-approved files |
-| Stream a Mac to Android | Enable Android streaming in Desktop sharing | Native H.264, optional stereo audio and input over the paired TLS connection |
+| Stream a Mac to Android | Enable Android streaming in Desktop sharing | H.264 or optional HEVC, optional Opus or PCM stereo, and input over pinned TLS |
 | Stream a Windows or Linux desktop with sound and input | Pair with Sunshine, then choose Desktop | A separate native streaming connection. Actual frame rate depends on the host, client and network |
 | Connect from outside home | Use a private VPN that routes between the two devices | No public port forwarding. The VPN must already be connected |
 | Use the original Mac workspace | Connect from the Swift app on iPhone, iPad or Mac | Existing Mac streaming, virtual display and Away paths still apply |

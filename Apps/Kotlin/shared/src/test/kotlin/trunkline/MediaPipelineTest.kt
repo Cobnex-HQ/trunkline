@@ -20,12 +20,14 @@ class MediaPipelineTest {
                 entered.countDown()
                 release.await(5,TimeUnit.SECONDS)
             } else recovered.countDown()
-        }, audio = { audio.countDown() }, refresh = { requests++ }, drain = {},
+        }, audio = { audio.countDown() }, refresh = { requests++ },
             releaseVideo = { released.countDown() }, releaseAudio = { released.countDown() })
         try {
             pipeline.offer(frame(0))
             assertTrue(entered.await(2,TimeUnit.SECONDS))
-            for(i in 1..50) pipeline.offer(frame(i))
+            for(i in 1..3) pipeline.offer(frame(i))
+            assertEquals(1,requests, "A third waiting delta must trigger recovery")
+            for(i in 4..50) pipeline.offer(frame(i))
             pipeline.offer(Sound(ByteArray(4)))
             assertTrue(audio.await(2,TimeUnit.SECONDS))
             assertEquals(1,requests)
@@ -71,7 +73,7 @@ class MediaPipelineTest {
                 release.await(5,TimeUnit.SECONDS)
             }
             if (n == 10) finished.countDown()
-        }, refresh = {}, drain = {}, releaseVideo = {}, releaseAudio = {})
+        }, refresh = {},  releaseVideo = {}, releaseAudio = {})
         try {
             pipeline.offer(Sound(ByteArray(9600)))
             assertTrue(entered.await(2,TimeUnit.SECONDS))

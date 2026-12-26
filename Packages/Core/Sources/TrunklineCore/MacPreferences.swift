@@ -22,11 +22,13 @@ public struct MacPreferences: Codable, Equatable, Sendable {
     public var inputMode: DesktopInputMode = .directTouch
     public var pacing: StreamPacingMode = .lowLatency
     public var adaptiveQuality = true
+    public var highRefresh = false
+    public var preferHEVC = false
     public var statistics = false
     public var displayID: String?
     public init() {}
     private enum CodingKeys: String, CodingKey {
-        case connectionRoute, clipboard, profile, inputMode, pacing, adaptiveQuality, statistics, displayID
+        case connectionRoute, clipboard, profile, inputMode, pacing, adaptiveQuality, highRefresh, preferHEVC, statistics, displayID
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -36,6 +38,8 @@ public struct MacPreferences: Codable, Equatable, Sendable {
         inputMode = (try? values.decode(DesktopInputMode.self, forKey: .inputMode)) ?? .directTouch
         pacing = (try? values.decode(StreamPacingMode.self, forKey: .pacing)) ?? .lowLatency
         adaptiveQuality = (try? values.decode(Bool.self, forKey: .adaptiveQuality)) ?? true
+        highRefresh = (try? values.decode(Bool.self, forKey: .highRefresh)) ?? false
+        preferHEVC = (try? values.decode(Bool.self, forKey: .preferHEVC)) ?? false
         statistics = (try? values.decode(Bool.self, forKey: .statistics)) ?? false
         displayID = try? values.decode(String.self, forKey: .displayID)
     }

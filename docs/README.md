@@ -15,6 +15,7 @@ Start with the [repository README](../README.md) to install tools and build from
 | --- | --- |
 | [Development](DEVELOPMENT.md) | Setup, incremental builds, signing, generated files and troubleshooting |
 | [Cross-platform setup](CROSS-PLATFORM.md) | Android, Windows and Linux builds, pairing and streaming |
+| [Mobile streaming performance](STREAMING-PERFORMANCE.md) | Codec selection, buffering and Android emulator measurements |
 | [Android interface](ANDROID-MATERIAL3.md) | Phone and tablet layouts, navigation and themes |
 | [Architecture](ARCHITECTURE.md) | Module ownership, source entry points, streaming and input boundaries |
 | [Testing](TESTING.md) | Suite selection, simulator commands, CI coverage and device acceptance |

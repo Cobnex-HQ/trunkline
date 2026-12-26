@@ -3,15 +3,15 @@ package trunkline
 import java.io.Closeable
 import kotlin.concurrent.thread
 
-/** One producer (the TLS reader), one owner per device. Never call device code under a queue lock. */
+/** One owner per device. Never call device code under a queue lock. */
 class MediaPipeline(
     video: (Picture) -> Unit, audio: (Sound) -> Unit,
-    private val refresh: () -> Unit, drain: () -> Unit,
+    private val refresh: () -> Unit,
     releaseVideo: () -> Unit, releaseAudio: () -> Unit
 ) : Closeable {
     private class Lane<T : Any>(
         name: String, consume: (T) -> Unit, release: () -> Unit,
-        private val size: (T) -> Int, drain: (() -> Unit)? = null
+        private val size: (T) -> Int
     ) {
         private val lock = Object()
         private val queue = ArrayDeque<T>()
@@ -21,20 +21,16 @@ class MediaPipeline(
         init {
             thread(name = "Trunkline $name", isDaemon = true) {
                 try {
-                    var polls = 0
                     while (true) {
                         val item = synchronized(lock) {
-                            if (queue.isEmpty() && !closed) lock.wait(if (polls > 0) 6L else 0L)
+                            while (queue.isEmpty() && !closed) lock.wait()
                             if (closed) return@thread
-                            queue.removeFirstOrNull()?.also { bytes -= size(it) }
+                            queue.removeFirst().also {
+                                bytes -= size(it)
+                                lock.notifyAll()
+                            }
                         }
-                        if (item != null) {
-                            consume(item)
-                            if (drain != null) polls = 20
-                        } else if (polls > 0) {
-                            polls--
-                            drain?.invoke()
-                        }
+                        consume(item)
                     }
                 } finally { release() }
             }
@@ -42,6 +38,12 @@ class MediaPipeline(
 
         fun push(item: T, maxCount: Int, maxBytes: Int, dependent: Boolean) = synchronized(lock) {
             if (closed) return@synchronized true
+            // Permit the consumer to take one queued reference on a brief scheduling burst.
+            // A keyframe can supersede the whole queue without a wait.
+            if (dependent && item is Picture && !item.key && queue.size >= maxCount) {
+                lock.wait(8)
+                if (closed) return@synchronized true
+            }
             while (queue.size >= maxCount || bytes + size(item) > maxBytes) {
                 if (dependent) {
                     queue.clear()
@@ -53,33 +55,45 @@ class MediaPipeline(
             }
             queue.addLast(item)
             bytes += size(item)
-            lock.notify()
+            lock.notifyAll()
             true
         }
 
         fun stop() = synchronized(lock) {
             closed = true
             queue.clear()
-            lock.notify()
+            lock.notifyAll()
         }
     }
 
-    private val pictures = Lane("video", video, releaseVideo, { it.data.size }, drain)
-    private val samples = Lane("audio", audio, releaseAudio, { it.data.size })
+    private val pictures = Lane("video", video, releaseVideo, { it.data.size })
+    private val samples = Lane("audio", audio, releaseAudio, { if(it.opus) 3840 else it.data.size })
     private var recovering = false
+    private var requestedAt = 0L
+    @Volatile var recoveries = 0
+        private set
 
-    fun offer(frame: Media) {
+    private fun requestReference() {
+        val now = System.nanoTime()
+        if (!recovering || now - requestedAt >= 500_000_000L) {
+            requestedAt = now
+            recoveries++
+            recovering = true
+            refresh()
+        }
+    }
+
+    @Synchronized fun offer(frame: Media) {
         when (frame) {
             is Picture -> {
-                if (recovering && !frame.key) return
-                if (!pictures.push(frame, 6, 2 * LIMIT, true)) {
+                if (recovering && !frame.key) { requestReference(); return }
+                if (!pictures.push(frame, 2, 2 * LIMIT, true)) {
                     // A dropped reference invalidates all subsequent deltas until an IDR.
                     if (!frame.key) {
-                        recovering = true
-                        refresh()
+                        requestReference()
                         return
                     }
-                    pictures.push(frame, 6, 2 * LIMIT, true)
+                    pictures.push(frame, 2, 2 * LIMIT, true)
                 }
                 recovering = false
             }

@@ -60,9 +60,11 @@ private class PinnedTrust(private val expected: String) : X509TrustManager {
     }
 }
 
+private val wireJson = Gson()
+
 fun message(kind: String, vararg fields: Pair<String, Any>): JsonObject {
     val body = JsonObject()
-    fields.forEach { (key, value) -> body.add(key, Gson().toJsonTree(value)) }
+    fields.forEach { (key, value) -> body.add(key, wireJson.toJsonTree(value)) }
     return JsonObject().apply { add(kind, body) }
 }
 
@@ -103,20 +105,35 @@ class Channel(private val socket: SSLSocket) : Closeable {
         fun connect(pair: Pairing, passcode: String, device: String, identity: UUID,
                     track: (SSLSocket) -> Boolean = { true }): Channel {
             require(passcode.toByteArray().size in 8..64) { "Enter the connection passcode." }
+            return pinned(pair,35000,track) { channel ->
+                val digest = java.nio.ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(identity.toString().toByteArray()))
+                val claim = mapOf("id" to UUID(digest.long, digest.long).toString(),
+                    "secret" to identity.toString(), "name" to device, "receivesAwayTicket" to false)
+                channel.send(message("authenticate", "passcode" to passcode, "device" to claim))
+            }
+        }
+        fun media(pair:Pairing, token:UUID, track:(SSLSocket)->Boolean):Channel =
+            pinned(pair,2500,track) { channel ->
+                channel.send(message("attachMedia","token" to token.toString()))
+                require(channel.receive().has("pong"))
+            }
+
+        private fun pinned(pair:Pairing, timeout:Int, track:(SSLSocket)->Boolean, hello:(Channel)->Unit):Channel {
             val ctx = SSLContext.getInstance("TLS")
             ctx.init(null, arrayOf(PinnedTrust(pair.pin)), SecureRandom())
             val socket = ctx.socketFactory.createSocket() as SSLSocket
             try {
                 if (!track(socket)) throw InterruptedIOException("Connection cancelled")
-                socket.soTimeout = 35000
+                socket.tcpNoDelay = true
+                socket.soTimeout = timeout
                 socket.enabledProtocols = socket.supportedProtocols.filter { it in listOf("TLSv1.2","TLSv1.3") }.toTypedArray()
-                socket.connect(InetSocketAddress(pair.host, pair.port), 9000)
+                socket.connect(InetSocketAddress(pair.host, pair.port), minOf(9000,timeout))
                 socket.startHandshake()
                 if (!track(socket)) throw InterruptedIOException("Connection cancelled")
-                val digest = java.nio.ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(identity.toString().toByteArray()))
-                val claim = mapOf("id" to UUID(digest.long, digest.long).toString(),
-                    "secret" to identity.toString(), "name" to device, "receivesAwayTicket" to false)
-                return Channel(socket).apply { send(message("authenticate", "passcode" to passcode, "device" to claim)) }
+                val result = Channel(socket)
+                hello(result)
+                socket.soTimeout = 35000
+                return result
             } catch (e: Exception) {
                 socket.close()
                 throw e
@@ -127,6 +144,7 @@ class Channel(private val socket: SSLSocket) : Closeable {
 
 data class Entry(val name: String, val path: String, val folder: Boolean, val size: Long)
 interface Viewer {
+    fun wantsMediaChannel() = false
     fun capabilities(flags:Set<String>) {}
     fun event(frame:JsonObject) {}
     fun media(frame:Media) {}
@@ -145,6 +163,34 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
     @Volatile private var channel: Channel? = null
     @Volatile private var closed = false
     @Volatile private var transport: SSLSocket? = null
+    @Volatile private var mediaSocket: SSLSocket? = null
+    @Volatile private var mediaChannel: Channel? = null
+    val isolated get() = mediaChannel != null
+    private fun openMedia(pair:Pairing, ticket:UUID) {
+        val lane = try {
+            Channel.media(pair,ticket) { mediaSocket=it; !closed && channel!=null }
+        } catch (_:Exception) { mediaSocket=null; return }
+        mediaChannel=lane
+        kotlin.concurrent.thread(isDaemon=true,name="Trunkline media reader") {
+            try {
+                lane.use {
+                    while(!closed && channel!=null) {
+                        when(val event=it.receiveEvent()) {
+                            is Picture, is Sound -> if(!closed && channel!=null) view.media(event as Media)
+                            is JsonObject -> require(event.has("pong"))
+                            else -> break
+                        }
+                    }
+                }
+            } catch (_:Exception) {
+                // The host falls back to the authenticated primary connection on EOF.
+            } finally {
+                mediaChannel=null
+                mediaSocket=null
+                // The host requests an IDR on fallback, even if media was still idle.
+            }
+        }
+    }
     private val awaitingImage = java.util.concurrent.atomic.AtomicBoolean()
     private val writer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
     private fun deliver(block: Viewer.() -> Unit) = ui { if (!closed) view.block() }
@@ -184,17 +230,36 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
                     val accepted = response.getAsJsonObject("accepted") ?: error("Unexpected reply")
                     val flags = accepted.getAsJsonArray("fileFeatures")?.map { it.asString }.orEmpty()
                     val name = accepted["name"].asString.take(100)
-                    deliver { capabilities(flags.toSet()); ready(name, PREVIEW in flags, POINTER in flags, "portableOnly" !in flags || FILES in flags) }
+                    fun announce() = deliver {
+                        capabilities(flags.toSet())
+                        ready(name, PREVIEW in flags, POINTER in flags, "portableOnly" !in flags || FILES in flags)
+                    }
+                    val negotiate = java.util.concurrent.atomic.AtomicBoolean(
+                        view.wantsMediaChannel() && "mediaChannelV1" in flags)
+                    if(negotiate.get()) {
+                        socket.send(message("requestMediaChannel"))
+                        writer.schedule({
+                            if(channel!=null && negotiate.compareAndSet(true,false)) announce()
+                        },3,java.util.concurrent.TimeUnit.SECONDS)
+                    } else announce()
                     val ping=java.util.concurrent.atomic.AtomicLong()
                     writer.scheduleAtFixedRate({ ping.set(System.nanoTime()); send(message("ping")) }, 10, 10, java.util.concurrent.TimeUnit.SECONDS)
                     while (!closed) {
                         val packet = socket.receiveEvent()
                         if (packet is Media) {
                             if (packet is ConsoleBytes) deliver { media(packet) }
-                            else if (!closed) view.media(packet)
+                            else if (!closed && mediaChannel==null) view.media(packet)
                             continue
                         }
                         val frame = packet as JsonObject
+                        if(frame.has("mediaTicket")) {
+                            if(negotiate.compareAndSet(true,false)) {
+                                val token=runCatching { UUID.fromString(frame.getAsJsonObject("mediaTicket")["token"].asString) }.getOrNull()
+                                if(token!=null) openMedia(pair,token)
+                                announce()
+                            }
+                            continue
+                        }
                         if (transfers.handle(frame)) continue
                         when {
                             frame.has("fileList") -> {
@@ -220,6 +285,9 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
                             }
                             frame.has("ping") -> send(message("pong"))
                             frame.has("pong") -> {
+                                mediaChannel?.let { lane ->
+                                    runCatching { lane.send(message("ping")) }.onFailure { runCatching { lane.close() } }
+                                }
                                 val ms=(System.nanoTime()-ping.get())/1000000
                                 deliver { latency(ms) }
                             }
@@ -238,6 +306,7 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
             } finally {
                 transport = null
                 channel = null
+                runCatching { mediaSocket?.close() }
                 closedByPeer()
                 writer.shutdownNow()
                 deliver { if(recoverable) networkLost(reason) else status(reason,false) }
@@ -264,6 +333,7 @@ class Client(private val view: Viewer, private val ui: (() -> Unit) -> Unit) : C
         writer.shutdownNow()
         val active = transport
         kotlin.concurrent.thread(isDaemon = true) {
+            runCatching { mediaSocket?.close() }
             runCatching { active?.close() }
             closedByPeer()
         }

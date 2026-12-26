@@ -17,6 +17,7 @@ public enum MacPhoneError: Error, LocalizedError {
 public enum PointerPhase: String, Codable, Sendable { case move, down, up, rightClick }
 public struct VideoFrame: Codable, Equatable, Sendable {
     public let bytes: Data
+    public let vps: Data?
     public let sps: Data
     public let pps: Data
     public let width: Int
@@ -29,12 +30,16 @@ public struct VideoFrame: Codable, Equatable, Sendable {
             let size = data[offset..<(offset+4)].reduce(0) { ($0 << 8) | Int($1) }
             offset += 4
             guard size > 0, size <= data.endIndex - offset else { return false }
-            if data[offset] & 0x1f == 5 { found = true }
+            if vps != nil {
+                guard size >= 2 else { return false }
+                if (16...21).contains((data[offset] >> 1) & 63) { found = true }
+            } else if data[offset] & 0x1f == 5 { found = true }
             offset += size
         }
         return offset == data.endIndex && found
     }
-    public init(bytes: Data, sps: Data, pps: Data, width: Int, height: Int) {
+    public init(bytes: Data, sps: Data, pps: Data, width: Int, height: Int, vps: Data? = nil) {
+        self.vps = vps
         self.bytes = bytes; self.sps = sps; self.pps = pps; self.width = width; self.height = height
     }
 }
@@ -69,7 +74,11 @@ public enum WireMessage: Codable, Equatable, Sendable {
     case accepted(name: String, display: DesktopDisplay, fileFeatures: [String]? = nil)
     case awayTicket(RemoteAccessTicket)
     case failure(String, cause: ConnectionFailureCause? = nil)
-    case openPortableStream(profile: StreamProfile, tablet: Bool, audio: Bool)
+    case requestMediaChannel
+    case mediaTicket(token: UUID)
+    case attachMedia(token: UUID)
+    case openPortableStream(profile: StreamProfile, tablet: Bool, audio: Bool, opus: Bool? = nil, fps: Int? = nil, hevc: Bool? = nil)
+    case opusAudio(Data)
     case startStream(profile: StreamProfile)
     case video(VideoFrame)
     case audio(AudioPacket)
@@ -152,15 +161,25 @@ public enum PacketCodec {
         if case let .video(frame) = message {
             guard (1...8192).contains(frame.width), (1...8192).contains(frame.height), !frame.sps.isEmpty, !frame.pps.isEmpty,
                 frame.sps.count <= 4096, frame.pps.count <= 4096, !frame.bytes.isEmpty else { throw MacPhoneError.invalidPacket }
-            body.append(1)
-            for value in [frame.width, frame.height, frame.sps.count, frame.pps.count] {
+            var header = [frame.width, frame.height, frame.sps.count, frame.pps.count]
+            if let vps = frame.vps {
+                guard (1...4096).contains(vps.count) else { throw MacPhoneError.invalidPacket }
+                header.append(vps.count)
+            }
+            body.append(frame.vps == nil ? 1 : 5)
+            for value in header {
                 var number = UInt16(value).bigEndian
                 withUnsafeBytes(of: &number) { body.append(contentsOf: $0) }
             }
+            if let vps = frame.vps { body.append(vps) }
             body.append(frame.sps); body.append(frame.pps); body.append(frame.bytes)
         } else if case let .terminalOutput(id, bytes, reset) = message {
             guard bytes.count <= 512 * 1024 else { throw MacPhoneError.invalidPacket }
             body.append(3); body.append(contentsOf: id.uuidString.utf8); body.append(reset ? 1 : 0); body.append(bytes)
+        } else if case let .opusAudio(packet) = message {
+            guard (1...1275).contains(packet.count) else { throw MacPhoneError.invalidPacket }
+            body.append(contentsOf: [4, 3, 192]) // 960 samples at 48 kHz
+            body.append(packet)
         } else if case let .audio(audio) = message {
             guard audio.isValid else { throw MacPhoneError.invalidPacket }
             body.append(2)
@@ -182,19 +201,28 @@ public enum PacketCodec {
                 let value = String(data: body.subdata(in: 1..<37), encoding: .utf8), let id = UUID(uuidString: value), body[37] <= 1 else { throw MacPhoneError.invalidPacket }
             return .terminalOutput(id: id, bytes: Data(body.dropFirst(38)), reset: body[37] == 1)
         }
+        if type == 4 {
+            guard (4...1278).contains(body.count), body[1] == 3, body[2] == 192 else { throw MacPhoneError.invalidPacket }
+            return .opusAudio(Data(body.dropFirst(3)))
+        }
         if type == 2 {
             guard body.count >= 3 else { throw MacPhoneError.invalidPacket }
             let packet = AudioPacket(samples: Data(body.dropFirst(3)), frameCount: Int(body[1]) << 8 | Int(body[2]))
             guard packet.isValid else { throw MacPhoneError.invalidPacket }
             return .audio(packet)
         }
-        guard type == 1, body.count >= 9 else { throw MacPhoneError.invalidPacket }
+        guard (type == 1 || type == 5), body.count >= (type == 5 ? 11 : 9) else { throw MacPhoneError.invalidPacket }
         func number(_ offset: Int) -> Int { Int(body[offset]) << 8 | Int(body[offset + 1]) }
         let width = number(1), height = number(3), spsSize = number(5), ppsSize = number(7)
-        let end = 9 + spsSize + ppsSize
+        let vpsSize = type == 5 ? number(9) : 0
+        guard type != 5 || (1...4096).contains(vpsSize) else { throw MacPhoneError.invalidPacket }
+        let start = type == 5 ? 11 + vpsSize : 9
+        let end = start + spsSize + ppsSize
         guard (1...8192).contains(width), (1...8192).contains(height), (1...4096).contains(spsSize),
             (1...4096).contains(ppsSize), end < body.count else { throw MacPhoneError.invalidPacket }
-        return .video(VideoFrame(bytes: Data(body[end...]), sps: body.subdata(in: 9..<(9+spsSize)), pps: body.subdata(in: (9+spsSize)..<end), width: width, height: height))
+        return .video(VideoFrame(bytes: Data(body[end...]), sps: body.subdata(in: start..<(start+spsSize)),
+                                 pps: body.subdata(in: (start+spsSize)..<end), width: width, height: height,
+                                 vps: type == 5 ? body.subdata(in: 11..<start) : nil))
     }
 }
 public struct PacketParser {

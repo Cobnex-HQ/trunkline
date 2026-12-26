@@ -152,6 +152,15 @@ class MainActivity : AppCompatActivity(), Viewer {
     private var click=false
     private var tablet=false
     private var native=false
+    private var preferHEVC=false
+    private val decoders by lazy {
+        runCatching {
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+                .codecInfos.filter { !it.isEncoder }.flatMap { it.supportedTypes.toList() }.toSet()
+        }.getOrDefault(emptySet())
+    }
+    private var preferOpus=true
+    private var highRefresh=false
     private var audio=false
     private var profile="balanced"
     private var path=""
@@ -426,6 +435,7 @@ class MainActivity : AppCompatActivity(), Viewer {
         path=""; tab="Desktop"; tablet=false; audio=false
         login(item?.link.orEmpty(),item?.route.orEmpty(),reason=reason)
     }
+    override fun wantsMediaChannel()=true
     override fun capabilities(flags:Set<String>) { this.flags=flags }
     override fun ready(name:String,preview:Boolean,clicks:Boolean,files:Boolean) {
         val item=host?.copy(name=name.ifBlank { "Computer" }) ?: return
@@ -612,12 +622,46 @@ class MainActivity : AppCompatActivity(), Viewer {
                 override fun surfaceCreated(holder:SurfaceHolder) {
                     if(video!==surface || !foreground) return
                     val session=client ?: return
-                    player=Playback(holder.surface,{session.request(message("requestKeyframe"))},{w,h->
+                    val hevc=preferHEVC && "hevcV1" in flags && "video/hevc" in decoders
+                    val opus=audio && preferOpus && "opus20V1" in flags && "audio/opus" in decoders
+                    fun recover(reason:String) {
+                        if(hevc || highRefresh) {
+                            preferHEVC=false
+                            highRefresh=false
+                            workspace()
+                            warning("Retrying with standard H.264 video.")
+                        } else fallback(reason)
+                    }
+                    player=Playback(holder.surface,audio,{session.request(message("requestKeyframe"))},{w,h->
                         handler.post { if(video===surface) fit(w,h) }
-                    },{msg->handler.post { if(video===surface) { if(msg.startsWith("Video")) fallback(msg) else warning(msg) } }})
-                    send("openPortableStream","profile" to profile,"tablet" to tablet,"audio" to audio)
+                    },{msg->handler.post {
+                        if(video===surface) {
+                            if(msg.startsWith("Video")) recover(msg)
+                            else if(opus) { preferOpus=false; workspace() }
+                            else warning(msg)
+                        }
+                    }})
+                    val power=getSystemService(PowerManager::class.java)
+                    val constrained=power.isPowerSaveMode || (Build.VERSION.SDK_INT>=29 &&
+                        power.currentThermalStatus>=PowerManager.THERMAL_STATUS_SEVERE)
+                    val maximum=video.display?.supportedModes?.filter { mode ->
+                        mode.physicalWidth==video.display.mode.physicalWidth &&
+                            mode.physicalHeight==video.display.mode.physicalHeight
+                    }?.maxOfOrNull { it.refreshRate } ?: 60f
+                    val fps=when {
+                        profile=="dataSaver" -> 30
+                        !highRefresh || constrained || "fastFramesV1" !in flags -> 60
+                        maximum>=119f -> 120
+                        maximum>=89f -> 90
+                        else -> 60
+                    }
+                    if(Build.VERSION.SDK_INT>=30) runCatching {
+                        holder.surface.setFrameRate(fps.toFloat(),Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                    }
+                    send("openPortableStream","profile" to profile,"tablet" to tablet,"audio" to audio,
+                        "fps" to fps,"opus" to opus,"hevc" to hevc)
                     handler.postDelayed({
-                        if(video===surface && player?.shown!=true) fallback("No frames received. Showing preview.")
+                        if(video===surface && player?.shown!=true) recover("No frames received. Showing preview.")
                     },8500)
                 }
                 override fun surfaceChanged(h:SurfaceHolder,f:Int,w:Int,height:Int) {}
@@ -649,8 +693,28 @@ class MainActivity : AppCompatActivity(), Viewer {
             actions.add((if(relative) "Direct touch" else "Trackpad") to { relative=!relative; workspace() })
         }
         if(native && "androidAudioV1" in flags) actions.add((if(audio) "Mute" else "Sound on") to { audio=!audio; workspace() })
+        if(native && "hevcV1" in flags && "video/hevc" in decoders) {
+            actions.add((if(preferHEVC) "Use H.264" else "Prefer HEVC") to {
+                preferHEVC=!preferHEVC
+                workspace()
+            })
+        }
+        if(native && "fastFramesV1" in flags && frame.display?.supportedModes?.any { it.refreshRate>=89f }==true) {
+            actions.add((if(highRefresh) "Limit to 60 Hz" else "High refresh rate") to {
+                highRefresh=!highRefresh
+                workspace()
+            })
+        }
+        if(native) actions.add("Stream statistics" to {
+            val current=player
+            val path=if(client?.isolated==true) "Dedicated TLS" else "Shared TLS"
+            val resolution=size?.let { "${it.first} × ${it.second}" } ?: "Waiting for video"
+            dialog().setTitle("Stream statistics")
+                .setMessage("$resolution\n$path\n${current?.videoCodec} · ${current?.audioCodec}\n${current?.fps ?: 0} rendered fps\n${current?.decodeMs ?: 0} ms last decode\n$latency ms round trip\n${current?.recoveries ?: 0} queue recoveries")
+                .setPositiveButton("Close",null).show()
+        })
         if(native) actions.add("Quality" to {
-            options("Stream quality",listOf("720p · 30 fps","720p · 60 fps","1600 px · 60 fps","1920 px · 60 fps","High bitrate · 60 fps")) {
+            options("Stream quality",listOf("Save bandwidth · 30 fps","Responsive · 1280 px","Balanced · 1600 px","Sharper text · 1920 px","Local high · 20 Mbps")) {
                 profile=listOf("dataSaver","responsive","balanced","detail","localHigh")[it]; workspace()
             }
         })

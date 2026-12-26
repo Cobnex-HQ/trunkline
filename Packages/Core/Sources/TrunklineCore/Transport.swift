@@ -3,8 +3,17 @@ import Network
 import Security
 import LocalAuthentication
 
-/// Access on the main queue. NWConnection preserves message order; cap queued bytes to
-/// disconnect slow receivers rather than retaining an unbounded video backlog.
+/// Only media can be pre-framed by an encoder queue for delivery after permission checks.
+public struct EncodedMedia: Sendable {
+    fileprivate let packet: Data
+    public init(_ message: WireMessage) throws {
+        switch message {
+        case .video, .audio, .opusAudio: packet = try PacketCodec.encode(message)
+        default: throw MacPhoneError.invalidPacket
+        }
+    }
+}
+
 @MainActor
 public final class SecureChannel {
     public var onMessage: ((WireMessage) -> Void)?
@@ -14,7 +23,14 @@ public final class SecureChannel {
     private let connection: NWConnection
     private var parser = PacketParser()
     public var portableMediaEnabled = false
-    public var mediaBacklogged: Bool { pendingBytes > 512 * 1024 }
+    public func mediaBacklogged(kbps: Int) -> Bool {
+        // Bound the application write backlog to roughly 80 ms with room for small bursts.
+        pendingBytes > max(48 * 1024, min(512 * 1024, kbps * 10))
+    }
+    public func sendMedia(_ media: EncodedMedia) {
+        guard !closed, portableMediaEnabled else { return }
+        write(media.packet)
+    }
     private var pendingBytes = 0
     private var closed = false
     private var established = false
@@ -53,18 +69,20 @@ public final class SecureChannel {
     public func send(_ message: WireMessage) {
         guard !closed else { return }
         guard CompanionTransportPolicy.allows(message, portable: self.portableMediaEnabled) else { close("Desktop traffic requires the desktop connection."); return }
-        do {
-            let data = try PacketCodec.encode(message)
-            guard pendingBytes + data.count <= 8 * 1024 * 1024 else { close("Network too slow. Reconnect on a faster connection."); return }
-            pendingBytes += data.count
-            connection.send(content: data, completion: .contentProcessed { [weak self] error in
-                MainActor.assumeIsolated {
+        do { write(try PacketCodec.encode(message)) }
+        catch { close(error.localizedDescription) }
+    }
+    private func write(_ data: Data) {
+        guard pendingBytes + data.count <= 8 * 1024 * 1024 else { close("Network too slow. Reconnect on a faster connection."); return }
+        let count = data.count
+        pendingBytes += count
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                self.pendingBytes -= data.count
+                self.pendingBytes -= count
                 if let error { self.networkFailed(error) }
-                }
-            })
-        } catch { close(error.localizedDescription) }
+            }
+        })
     }
     /// Deliver an admission error before closing, so the peer receives the reason.
     public func reject(_ reason: String, cause: ConnectionFailureCause? = nil) {

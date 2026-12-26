@@ -115,9 +115,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
     
-    while (LiPollNextVideoFrame(&handle, &du)) {
+    // Bound catch-up work per display tick so a burst cannot starve touch events.
+    const CFTimeInterval deadline = CACurrentMediaTime() + 0.003;
+    int remaining = 4;
+    while (remaining-- > 0 && LiPollNextVideoFrame(&handle, &du)) {
         LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
         
+        if (CACurrentMediaTime() >= deadline) break;
         if (framePacing) {
             // Calculate the actual display refresh rate
             double displayRefreshRate = 1 / (_displayLink.targetTimestamp - _displayLink.timestamp);
@@ -141,41 +145,46 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     [_displayLink invalidate];
 }
 
-#define NALU_START_PREFIX_SIZE 3
 #define NAL_LENGTH_PREFIX_SIZE 4
-
-- (void)updateAnnexBBufferForRange:(CMBlockBufferRef)frameBuffer dataBlock:(CMBlockBufferRef)dataBuffer offset:(int)offset length:(int)nalLength
-{
-    OSStatus status;
-    size_t oldOffset = CMBlockBufferGetDataLength(frameBuffer);
-    
-    // Append a 4 byte buffer to the frame block for the length prefix
-    status = CMBlockBufferAppendMemoryBlock(frameBuffer, NULL,
-                                            NAL_LENGTH_PREFIX_SIZE,
-                                            kCFAllocatorDefault, NULL, 0,
-                                            NAL_LENGTH_PREFIX_SIZE, 0);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferAppendMemoryBlock failed: %d", (int)status);
-        return;
+// Scan the original bytes once. Most desktop frames use four-byte prefixes,
+// so their lengths can be rewritten without allocating per-slice buffers.
+CMBlockBufferRef TrunklineConvertAnnexB(CMBlockBufferRef source, uint8_t *bytes, size_t length) {
+    if (!source || !bytes || length < 4 || CMBlockBufferGetDataLength(source) != length) return NULL;
+    size_t starts[256], payloads[256], count = 0;
+    BOOL inPlace = YES;
+    const uint8_t *cursor = bytes + 2, *end = bytes + length;
+    while (cursor < end) {
+        const uint8_t *one = memchr(cursor, 1, end - cursor);
+        if (!one) break;
+        cursor = one + 1;
+        if (one[-1] || one[-2]) continue;
+        if (count == 256 || cursor == end) return NULL;
+        BOOL four = one - bytes >= 3 && one[-3] == 0;
+        size_t start = (size_t)(one - bytes) - (four ? 3 : 2);
+        if (count && start <= payloads[count-1]) return NULL;
+        if (!four || (!count && start)) inPlace = NO;
+        starts[count] = start;
+        payloads[count++] = (size_t)(cursor - bytes);
     }
-    
-    // Write the length prefix to the new buffer
-    const int dataLength = nalLength - NALU_START_PREFIX_SIZE;
-    const uint8_t lengthBytes[] = {(uint8_t)(dataLength >> 24), (uint8_t)(dataLength >> 16),
-        (uint8_t)(dataLength >> 8), (uint8_t)dataLength};
-    status = CMBlockBufferReplaceDataBytes(lengthBytes, frameBuffer,
-                                           oldOffset, NAL_LENGTH_PREFIX_SIZE);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferReplaceDataBytes failed: %d", (int)status);
-        return;
+    if (!count) return NULL;
+    CMBlockBufferRef out = NULL;
+    if (!inPlace && CMBlockBufferCreateEmpty(NULL, 2 * (uint32_t)count, 0, &out) != noErr) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        size_t size = (i+1 < count ? starts[i+1] : length) - payloads[i];
+        uint32_t prefix = CFSwapInt32HostToBig((uint32_t)size);
+        if (inPlace) {
+            memcpy(bytes + starts[i], &prefix, sizeof(prefix));
+        } else {
+            size_t offset = CMBlockBufferGetDataLength(out);
+            if (CMBlockBufferAppendMemoryBlock(out, NULL, 4, kCFAllocatorDefault, NULL, 0, 4, 0) != noErr ||
+                CMBlockBufferReplaceDataBytes(&prefix, out, offset, 4) != noErr ||
+                CMBlockBufferAppendBufferReference(out, source, payloads[i], size, 0) != noErr) {
+                CFRelease(out);
+                return NULL;
+            }
+        }
     }
-    
-    // Attach the data buffer to the frame buffer by reference
-    status = CMBlockBufferAppendBufferReference(frameBuffer, dataBuffer, offset + NALU_START_PREFIX_SIZE, dataLength, 0);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
-        return;
-    }
+    return inPlace ? (CMBlockBufferRef)CFRetain(source) : out;
 }
 
 - (NSData*)getAv1CodecConfigurationBox:(NSData*)frameData  {
@@ -407,6 +416,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         if (bufferType != BUFFER_TYPE_PICDATA) {
             if (bufferType == BUFFER_TYPE_VPS || bufferType == BUFFER_TYPE_SPS || bufferType == BUFFER_TYPE_PPS) {
                 // Add new parameter set into the parameter set array
+                if (length < 4 || !data || data[0] != 0 || data[1] != 0 ||
+                    (data[2] != 1 && (data[2] != 0 || data[3] != 1 || length < 5))) {
+                    [parameterSetBuffers removeAllObjects];
+                    return DR_NEED_IDR;
+                }
                 int startLen = data[2] == 0x01 ? 3 : 4;
                 [parameterSetBuffers addObject:[NSData dataWithBytes:&data[startLen] length:length - startLen]];
             }
@@ -512,6 +526,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
     
+    if (!data || length <= 0) {
+        free(data);
+        return DR_NEED_IDR;
+    }
     // Check for previous decoder errors before doing anything
     if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
         Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
@@ -538,43 +556,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     
     // From now on, CMBlockBuffer owns the data pointer and will free it when it's dereferenced
     
-    status = CMBlockBufferCreateEmpty(NULL, 0, 0, &frameBlockBuffer);
-    if (status != noErr) {
-        Log(LOG_E, @"CMBlockBufferCreateEmpty failed: %d", (int)status);
+    if (videoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) {
+        frameBlockBuffer = TrunklineConvertAnnexB(dataBlockBuffer, data, (size_t)length);
+    } else {
+        frameBlockBuffer = (CMBlockBufferRef)CFRetain(dataBlockBuffer);
+    }
+    if (!frameBlockBuffer) {
         CFRelease(dataBlockBuffer);
         return DR_NEED_IDR;
     }
-    
-    // H.264 and HEVC formats require NAL prefix fixups from Annex B to length-delimited
-    if (videoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) {
-        int lastOffset = -1;
-        for (int i = 0; i < length - NALU_START_PREFIX_SIZE; i++) {
-            // Search for a NALU
-            if (data[i] == 0 && data[i+1] == 0 && data[i+2] == 1) {
-                // It's the start of a new NALU
-                if (lastOffset != -1) {
-                    // We've seen a start before this so enqueue that NALU
-                    [self updateAnnexBBufferForRange:frameBlockBuffer dataBlock:dataBlockBuffer offset:lastOffset length:i - lastOffset];
-                }
-                
-                lastOffset = i;
-            }
-        }
-        
-        if (lastOffset != -1) {
-            // Enqueue the remaining data
-            [self updateAnnexBBufferForRange:frameBlockBuffer dataBlock:dataBlockBuffer offset:lastOffset length:length - lastOffset];
-        }
-    }
-    else {
-        // For formats that require no length-changing fixups, just append a reference to the raw data block
-        status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
-        if (status != noErr) {
-            Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
-            return DR_NEED_IDR;
-        }
-    }
-        
+
     CMSampleBufferRef sampleBuffer;
     
     CMSampleTimingInfo sampleTiming = {kCMTimeInvalid, CMTimeMake(du->presentationTimeUs, 1000000), kCMTimeInvalid};
@@ -591,6 +582,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
 
+    if (!framePacing) {
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+        if (attachments && CFArrayGetCount(attachments)) {
+            CFMutableDictionaryRef flags = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            CFDictionarySetValue(flags, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+        }
+    }
     // Enqueue the next frame
     [self->displayLayer enqueueSampleBuffer:sampleBuffer];
     if ([[TrunklineExternalVideo shared] submit:sampleBuffer fromView:_view isKeyframe:du->frameType == FRAME_TYPE_IDR]) {

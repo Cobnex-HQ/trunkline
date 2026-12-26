@@ -86,6 +86,8 @@ final class HostModel: ObservableObject {
     private let defaults: UserDefaults
     private static let sharingEnabledKey = "host-sharing-enabled"
     private var startupTimeout: Task<Void, Never>?
+    private var mediaTicket: MediaTicket?
+    private weak var mediaPeer: SecureChannel?
     private var channels: [UUID: SecureChannel] = [:]
     private var admission = SessionAdmission()
     private var activeID: UUID? { admission.owner }
@@ -294,6 +296,7 @@ final class HostModel: ObservableObject {
         channels[id] = channel
         let files = HostFiles(root: sharedFolderPath.isEmpty ? nil : URL(fileURLWithPath: sharedFolderPath, isDirectory: true), resumable: resumableFiles)
         var authenticated = false
+        var mediaOnly = false
         var lastActivity = Date()
         let acceptedAt = Date()
         let watchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak channel] _ in
@@ -308,7 +311,24 @@ final class HostModel: ObservableObject {
         channel.onMessage = { [weak self, weak channel] message in
             guard let self, let channel else { return }
             lastActivity = Date()
+            if mediaOnly {
+                guard self.mediaPeer === channel, case .ping = message else { channel.close(); return }
+                channel.send(.pong)
+                return
+            }
             if !authenticated {
+                if case let .attachMedia(token) = message {
+                    guard self.mediaPeer == nil, self.activeID != nil,
+                          self.mediaTicket?.matches(owner: self.activeID, token: token,
+                              now: ProcessInfo.processInfo.systemUptime) == true else { channel.close(); return }
+                    self.mediaTicket = nil
+                    self.mediaPeer = channel
+                    authenticated = true
+                    mediaOnly = true
+                    channel.portableMediaEnabled = true
+                    channel.send(.pong)
+                    return
+                }
                 guard case let .authenticate(passcode, device) = message, self.limiter.isAllowed() else {
                     channel.reject("Authentication failed. Try again in one minute.", cause: .rateLimited); return
                 }
@@ -406,14 +426,20 @@ final class HostModel: ObservableObject {
                         if !Task.isCancelled, self.activeID == id { channel?.send(.operationError("Desktop pairing failed. " + error.localizedDescription, context: .init(.desktop, requestID: request.token))) }
                     }
                 }
-            case let .openPortableStream(profile, tablet, audio):
+            case .requestMediaChannel:
+                guard self.activeID == id, self.mediaPeer == nil else { return }
+                let token = UUID()
+                self.mediaTicket = MediaTicket(owner: id, token: token, now: ProcessInfo.processInfo.systemUptime)
+                channel.send(.mediaTicket(token: token))
+            case let .openPortableStream(profile, tablet, audio, opus, fps, hevc):
                 guard self.sunshine.desktopEnabled, self.portableCapture.nativeEnabled,
                       let display = tablet ? self.sunshine.tabletDisplayID.flatMap(UInt32.init) : CGMainDisplayID() else {
                     channel.send(.operationError("Enable Android streaming or create the tablet display first.", context:.init(.desktop)))
                     return
                 }
                 channel.portableMediaEnabled = true
-                self.portableCapture.stream(display:display, profile:profile, audio:audio, channel:channel) { [weak self] in
+                self.portableCapture.stream(display:display, profile:profile, audio:audio,
+                    opus: opus == true, fps: fps, hevc: hevc == true, channel:channel, media: { [weak self] in self?.mediaPeer }) { [weak self] in
                     guard let self, self.activeID == id, self.sunshine.desktopEnabled else { return false }
                     return tablet ? self.sunshine.tabletDisplayID == String(display) : CGMainDisplayID() == display
                 }
@@ -442,6 +468,10 @@ final class HostModel: ObservableObject {
             watchdog.invalidate()
             files.close()
             guard let self else { return }
+            if mediaOnly, self.channels[id] === self.mediaPeer {
+                self.mediaPeer = nil
+                self.portableCapture.requestKeyframe()
+            }
             self.channels[id] = nil
             if self.activeID == id { self.endSession(); self.status = self.isRunning ? "Ready for your iPhone or iPad" : "Remote access is off" }
         }
@@ -454,6 +484,10 @@ final class HostModel: ObservableObject {
         keepAwake.setSessionActive(false)
     }
     private func resetSessionResources() {
+        mediaTicket = nil
+        let peer = mediaPeer
+        mediaPeer = nil
+        peer?.close()
         portableCapture.reset()
         activeDeviceReceivesAwayTicket = false
         controlsTask?.cancel(); controlsTask = nil

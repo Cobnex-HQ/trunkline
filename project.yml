@@ -51,6 +51,7 @@ targets:
         HEADER_SEARCH_PATHS:
         - $(SRCROOT)/Engines/MacClient
         - $(SRCROOT)/Vendor/MoonlightCore/src
+        - $(SRCROOT)/Vendor/MoonlightSource/libs/opus/include/opus
   CompanionClientTests:
     type: bundle.unit-test
     platform: iOS
@@ -215,6 +216,7 @@ targets:
     info:
       path: Apps/iOS/Resources/Info.plist
       properties:
+        CADisableMinimumFrameDurationOnPhone: true
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleURLTypes:

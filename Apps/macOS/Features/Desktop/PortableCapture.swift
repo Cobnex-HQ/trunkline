@@ -20,6 +20,21 @@ struct PortableVideoGate {
 @MainActor
 final class PortableCapture {
     private var videoGate = PortableVideoGate()
+    private var quality = AdaptiveStreamPolicy(maximumKbps: 8000)
+    private var sampleStart = 0.0
+    private var sent = 0
+    private var blocked = 0
+
+    private func observe(backlog: Bool, now: Double) {
+        sent += 1
+        if backlog { blocked += 1 }
+        guard now - sampleStart >= 1 else { return }
+        defer { sent = 0; blocked = 0; sampleStart = now }
+        guard sent >= 8 else { return }
+        if let kbps = quality.observe(loss: Double(blocked) / Double(sent), sampleTime: now, now: now) {
+            live?.setBitrate(kbps)
+        }
+    }
     private var live: PortableStream?
     private var start: Task<Void,Never>?
     private var drag: CGPoint?
@@ -38,7 +53,8 @@ final class PortableCapture {
         var result = ["portableDesktopV1"]
         if input { result.append("portableClickV1") }
         if nativeEnabled {
-            result.append("androidStreamV1")
+            result += ["androidStreamV1","mediaChannelV1","opus20V1","fastFramesV1"]
+            result.append("hevcV1")
             if fullInput { result.append("androidInputV1") }
             if soundAllowed { result.append("androidAudioV1") }
         }
@@ -101,9 +117,49 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var capture: SCStream?
     private var encoder: VTCompressionSession?
     private var forceKey = true
+    private var opus: OpaquePointer?
+    private var audioBuffer = Data()
+    private let preferHEVC: Bool
+    private let requestedFPS: Int?
+    private let audioQueue = DispatchQueue(label: "trunkline.android.audio", qos: .userInitiated)
+
+    deinit { if let opus { opus_encoder_destroy(opus) } }
+    func setBitrate(_ kbps: Int) {
+        queue.async { [weak self] in
+            guard let encoder = self?.encoder else { return }
+            VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: kbps * 1000))
+        }
+    }
+    func sendAudio(_ pcm: Data) {
+        guard let opus else {
+            deliver(.audio(AudioPacket(samples: pcm, frameCount: pcm.count / 4)))
+            return
+        }
+        audioBuffer.append(pcm)
+        while audioBuffer.count >= 3840 {
+            var packet = [UInt8](repeating: 0, count: 1275)
+            let length = audioBuffer.withUnsafeBytes { raw in
+                opus_encode(opus, raw.bindMemory(to: Int16.self).baseAddress!, 960, &packet, 1275)
+            }
+            if length > 0 {
+                deliver(.opusAudio(Data(packet.prefix(Int(length)))))
+            } else {
+                deliver(.audio(AudioPacket(samples: Data(audioBuffer.prefix(3840)), frameCount: 960)))
+            }
+            audioBuffer.removeFirst(3840)
+        }
+    }
+    private func frameRate(_ profile: StreamProfile) -> Int {
+        StreamFrameRatePolicy.targetFramesPerSecond(for: profile, preStreamDisplayMaximum: requestedFPS ?? 60,
+            highRefresh: requestedFPS == 90 || requestedFPS == 120,
+            constrained: ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
     private let deliver: @Sendable (WireMessage?) -> Void
     private var width = 0, height = 0
-    init(display: CGDirectDisplayID, audio: Bool, deliver: @escaping @Sendable (WireMessage?) -> Void) {
+    init(display: CGDirectDisplayID, audio: Bool, compressAudio: Bool = false, fps: Int? = nil, hevc: Bool = false, deliver: @escaping @Sendable (WireMessage?) -> Void) {
+        preferHEVC = hevc
+        requestedFPS = fps
+        if audio && compressAudio { opus = TrunklineOpusEncoder() }
         self.display = display
         self.audio = audio
         self.deliver = deliver
@@ -113,40 +169,64 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard let screen = content.displays.first(where: { $0.displayID == display }) else { throw MacControlError.missingDisplay }
         let config = SCStreamConfiguration()
         let scale = min(2, Double(profile.maximumWidth) / Double(max(screen.width,screen.height)))
-        width = max(2,Int(Double(screen.width)*scale) & ~1)
-        height = max(2,Int(Double(screen.height)*scale) & ~1)
+        let width = max(2,Int(Double(screen.width)*scale) & ~1)
+        let height = max(2,Int(Double(screen.height)*scale) & ~1)
         config.width = width
         config.height = height
         config.showsCursor = true
         config.queueDepth = 3
-        config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(profile.framesPerSecond))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: Int32(frameRate(profile)))
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.capturesAudio = audio
         config.excludesCurrentProcessAudio = true
         config.sampleRate = 48000
         config.channelCount = 2
         try Task.checkCancellation()
-        try prepare(width: width, height: height, profile: profile)
+        try await prepare(width: width, height: height, profile: profile)
+        try Task.checkCancellation()
         let stream = SCStream(filter: SCContentFilter(display: screen, excludingWindows: []), configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        if audio { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
+        if audio { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
         try Task.checkCancellation()
         capture = stream
         try await stream.startCapture()
         if Task.isCancelled { stop() }
     }
-    func prepare(width: Int, height: Int, profile: StreamProfile) throws {
+    func prepare(width: Int, height: Int, profile: StreamProfile) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(with: Result {
+                    try configureEncoder(width: width, height: height, profile: profile)
+                })
+            }
+        }
+    }
+    private func configureEncoder(width: Int, height: Int, profile: StreamProfile) throws {
         self.width = width
         self.height = height
-        var session: VTCompressionSession?
-        guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
-            refcon: nil, compressionSessionOut: &session) == noErr, let session else { throw MacControlError.unavailable }
-        encoder = session
         let settings: [CFString: Any] = [kVTCompressionPropertyKey_RealTime:true,
             kVTCompressionPropertyKey_AllowFrameReordering:false, kVTCompressionPropertyKey_AverageBitRate:profile.bitrate,
-            kVTCompressionPropertyKey_ExpectedFrameRate:profile.framesPerSecond, kVTCompressionPropertyKey_MaxKeyFrameInterval:60]
-        guard VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary) == noErr else { throw MacControlError.unavailable }
+            kVTCompressionPropertyKey_ExpectedFrameRate:frameRate(profile), kVTCompressionPropertyKey_MaxKeyFrameInterval:60]
+        let fast = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
+                    kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
+        var attempts: [(CMVideoCodecType, CFDictionary?)] = [(kCMVideoCodecType_H264, fast), (kCMVideoCodecType_H264, nil)]
+        if preferHEVC {
+            let hardware = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
+            attempts.insert((kCMVideoCodecType_HEVC, hardware), at: 0)
+        }
+        for (codec, specification) in attempts {
+            var session: VTCompressionSession?
+            guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: codec,
+                encoderSpecification: specification, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
+                refcon: nil, compressionSessionOut: &session) == noErr, let session else { continue }
+            if VTSessionSetProperties(session, propertyDictionary: settings as CFDictionary) == noErr,
+               VTCompressionSessionPrepareToEncodeFrames(session) == noErr {
+                encoder = session
+                return
+            }
+            VTCompressionSessionInvalidate(session)
+        }
+        throw MacControlError.unavailable
     }
     func flush() {
         if let encoder { VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) }
@@ -161,7 +241,7 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func keyframe() { queue.async { self.forceKey = true } }
     func stream(_ stream: SCStream, didStopWithError error: Error) { deliver(nil) }
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard sample.isValid, encoder != nil else { return }
+        guard sample.isValid else { return }
         if type == .audio {
             guard audio, let fmt = sample.formatDescription?.audioStreamBasicDescription,
                   fmt.mSampleRate == 48000, fmt.mChannelsPerFrame == 2, fmt.mBitsPerChannel == 32,
@@ -181,7 +261,7 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                         }
                     }
                 }
-                deliver(.audio(AudioPacket(samples:data,frameCount:n)))
+                sendAudio(data)
             }
             return
         }
@@ -197,17 +277,24 @@ final class PortableStream: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             guard let self, status == noErr, let frame, let format = frame.formatDescription, let block = frame.dataBuffer else {
                 self?.keyframe(); return
             }
+            let hevc = CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC
             func parameter(_ i: Int) -> Data? {
                 var ptr: UnsafePointer<UInt8>?
                 var count = 0
-                guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex:i, parameterSetPointerOut:&ptr,
-                    parameterSetSizeOut:&count, parameterSetCountOut:nil, nalUnitHeaderLengthOut:nil) == noErr, let ptr else { return nil }
+                var length: Int32 = 0
+                let status = hevc
+                    ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, parameterSetIndex:i, parameterSetPointerOut:&ptr,
+                        parameterSetSizeOut:&count, parameterSetCountOut:nil, nalUnitHeaderLengthOut:&length)
+                    : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, parameterSetIndex:i, parameterSetPointerOut:&ptr,
+                        parameterSetSizeOut:&count, parameterSetCountOut:nil, nalUnitHeaderLengthOut:&length)
+                guard status == noErr, length == 4, let ptr else { return nil }
                 return Data(bytes:ptr,count:count)
             }
-            guard let sps = parameter(0), let pps = parameter(1), (1...3_900_000).contains(block.dataLength) else { self.keyframe(); return }
+            let vps = hevc ? parameter(0) : nil
+            guard (!hevc || vps != nil), let sps = parameter(hevc ? 1 : 0), let pps = parameter(hevc ? 2 : 1), (1...3_900_000).contains(block.dataLength) else { self.keyframe(); return }
             var bytes = Data(count:block.dataLength)
-            guard bytes.withUnsafeMutableBytes({ CMBlockBufferCopyDataBytes(block, atOffset:0, dataLength:block.dataLength, destination:$0.baseAddress!) }) == noErr else { return }
-            self.deliver(.video(VideoFrame(bytes:bytes,sps:sps,pps:pps,width:self.width,height:self.height)))
+            guard bytes.withUnsafeMutableBytes({ CMBlockBufferCopyDataBytes(block, atOffset:0, dataLength:block.dataLength, destination:$0.baseAddress!) }) == noErr else { self.keyframe(); return }
+            self.deliver(.video(VideoFrame(bytes:bytes,sps:sps,pps:pps,width:self.width,height:self.height,vps:vps)))
         }
         if result != noErr { forceKey = true }
     }
@@ -217,7 +304,8 @@ extension PortableCapture {
     var nativeEnabled: Bool { enabled && UserDefaults.standard.bool(forKey:"portableNative") }
     private var soundAllowed: Bool { UserDefaults.standard.bool(forKey:"portableSound") }
     private var fullInput: Bool { UserDefaults.standard.bool(forKey:"portableInput") && CGPreflightPostEventAccess() }
-    func stream(display: CGDirectDisplayID, profile: StreamProfile, audio: Bool, channel: SecureChannel,
+    func stream(display: CGDirectDisplayID, profile: StreamProfile, audio: Bool, opus: Bool, fps: Int?, hevc: Bool, channel: SecureChannel,
+                media: @escaping @MainActor () -> SecureChannel?,
                 valid: @escaping @MainActor () -> Bool) {
         stopStream()
         guard nativeEnabled, !audio || soundAllowed else {
@@ -227,23 +315,54 @@ extension PortableCapture {
         let token = UUID()
         generation = token
         videoGate = PortableVideoGate()
-        let stream = PortableStream(display: display, audio:audio) { [weak self, weak channel] message in
+        quality = AdaptiveStreamPolicy(maximumKbps: profile.bitrate / 1000)
+        sampleStart = ProcessInfo.processInfo.systemUptime
+        sent = 0; blocked = 0
+        // Cap retained packets even when the main actor is stalled. Reserve separate
+        // slots so audio cannot displace a video reference or delay its recovery.
+        let videoSlots = DispatchSemaphore(value: 2)
+        let audioSlots = DispatchSemaphore(value: 4)
+        let recoverySlot = DispatchSemaphore(value: 1)
+        let stream = PortableStream(display: display, audio:audio, compressAudio:opus, fps:fps, hevc:hevc) { [weak self, weak channel] message in
+            let isVideo: Bool
+            if case .video = message { isVideo = true } else { isVideo = false }
+            let slots = isVideo ? videoSlots : audioSlots
+            if message != nil && slots.wait(timeout: .now()) != .success {
+                if isVideo && recoverySlot.wait(timeout: .now()) == .success {
+                    DispatchQueue.main.async {
+                        defer { recoverySlot.signal() }
+                        guard let self, self.generation == token else { return }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        self.observe(backlog: true, now: now)
+                        if self.videoGate.action(backlogged: true, key: false, now: now) == .request {
+                            self.live?.keyframe()
+                        }
+                    }
+                }
+                return
+            }
+            // Serialize media on its producer queue. The main actor owns permission and session decisions.
+            let encoded = message.flatMap { try? EncodedMedia($0) }
             DispatchQueue.main.async {
+                defer { if message != nil { slots.signal() } }
                 guard let self, self.generation == token, let channel else { return }
-                guard valid(), self.nativeEnabled, !audio || self.soundAllowed, let message else {
+                guard valid(), self.nativeEnabled, !audio || self.soundAllowed, let message, let encoded else {
                     self.stopStream()
                     channel.send(.operationError("Streaming stopped. Check the Mac display and permissions.", context:.init(.desktop)))
                     return
                 }
+                let destination = media() ?? channel
+                let congested = destination.mediaBacklogged(kbps: self.quality.currentKbps)
                 if case .video(let frame) = message {
-                    switch self.videoGate.action(backlogged: channel.mediaBacklogged, key: frame.isKeyframe,
+                    self.observe(backlog: congested, now: ProcessInfo.processInfo.systemUptime)
+                    switch self.videoGate.action(backlogged: congested, key: frame.isKeyframe,
                                                  now: ProcessInfo.processInfo.systemUptime) {
                     case .request: self.live?.keyframe(); return
                     case .drop: return
                     case .send: break
                     }
-                } else if channel.mediaBacklogged { return }
-                channel.send(message)
+                } else if congested { return }
+                destination.sendMedia(encoded)
             }
         }
         live = stream

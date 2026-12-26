@@ -16,19 +16,47 @@ final class MacDesktopTests: XCTestCase {
         XCTAssertEqual(gate.action(backlogged: false, key: false, now: 1.6), .send)
     }
 
-    func testAndroidEncoderProducesAVCCKeyframeWithoutScreenCapture() throws {
+    func testPortableOpusBuffersPartialAudioWithoutScreenCapture() {
+        let packets = expectation(description: "Two Opus packets")
+        packets.expectedFulfillmentCount = 2
+        let stream = PortableStream(display: 0, audio: true, compressAudio: true) { message in
+            guard case .opusAudio(let data) = message else { XCTFail("Expected compressed sound"); return }
+            XCTAssertTrue((1...1275).contains(data.count))
+            packets.fulfill()
+        }
+        stream.sendAudio(Data(count: 1024))
+        stream.sendAudio(Data(count: 6656))
+        wait(for: [packets], timeout: 1)
+    }
+
+    func testAndroidEncoderProducesAVCCKeyframeWithoutScreenCapture() async throws {
+        try await checkPortableKeyframe(hevc: false)
+    }
+    func testHEVCNegotiationProvidesUsableKeyframeOrH264Fallback() async throws {
+        try await checkPortableKeyframe(hevc: true)
+    }
+    private func checkPortableKeyframe(hevc: Bool) async throws {
         let ready = expectation(description: "Android keyframe")
-        let stream = PortableStream(display: 0, audio: false) { message in
+        let stream = PortableStream(display: 0, audio: false, hevc: hevc) { message in
             guard case .video(let frame) = message else { return }
             XCTAssertEqual(frame.width, 320)
             XCTAssertEqual(frame.height, 240)
             XCTAssertTrue(frame.isKeyframe)
-            XCTAssertEqual(frame.sps.first.map { $0 & 31 }, 7)
-            XCTAssertEqual(frame.pps.first.map { $0 & 31 }, 8)
+            if let vps = frame.vps {
+                XCTAssertTrue(hevc)
+                XCTAssertEqual(vps.first.map { ($0 >> 1) & 63 }, 32)
+                XCTAssertEqual(frame.sps.first.map { ($0 >> 1) & 63 }, 33)
+                XCTAssertEqual(frame.pps.first.map { ($0 >> 1) & 63 }, 34)
+                print("Portable codec HEVC")
+            } else {
+                XCTAssertEqual(frame.sps.first.map { $0 & 31 }, 7)
+                XCTAssertEqual(frame.pps.first.map { $0 & 31 }, 8)
+                print("Portable codec H264")
+            }
             ready.fulfill()
         }
         defer { stream.stop() }
-        try stream.prepare(width: 320, height: 240, profile: .balanced)
+        try await stream.prepare(width: 320, height: 240, profile: .balanced)
         var pixel: CVPixelBuffer?
         let options = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
         XCTAssertEqual(CVPixelBufferCreate(nil, 320, 240, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, options, &pixel), kCVReturnSuccess)
@@ -40,7 +68,7 @@ final class MacDesktopTests: XCTestCase {
         CVPixelBufferUnlockBaseAddress(buffer, [])
         stream.encode(buffer, timestamp: .zero, duration: CMTime(value: 1, timescale: 60))
         stream.flush()
-        wait(for: [ready], timeout: 5)
+        await fulfillment(of: [ready], timeout: 5)
     }
 
     #if DEBUG

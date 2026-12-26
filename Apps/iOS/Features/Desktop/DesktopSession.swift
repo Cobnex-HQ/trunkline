@@ -19,6 +19,8 @@ final class DesktopSession: ObservableObject {
     @Published var profile: StreamProfile = .responsive { didSet { persist(\.profile, profile) } }
     @Published var inputMode: DesktopInputMode = .directTouch { didSet { persist(\.inputMode, inputMode) } }
     @Published var pacing: StreamPacingMode = .lowLatency { didSet { persist(\.pacing, pacing) } }
+    @Published var highRefresh = false { didSet { persist(\.highRefresh, highRefresh) } }
+    @Published var preferHEVC = false { didSet { persist(\.preferHEVC, preferHEVC) } }
     @Published var stats = false { didSet { persist(\.statistics, stats) } }
     @Published var adaptiveQuality = true { didSet { persist(\.adaptiveQuality, adaptiveQuality) } }
     private(set) var engine: TrunklineStream
@@ -64,6 +66,7 @@ final class DesktopSession: ObservableObject {
         preferences = store
         let saved = store.load(macID)
         profile = saved.profile; inputMode = saved.inputMode; pacing = saved.pacing
+        highRefresh = saved.highRefresh; preferHEVC = saved.preferHEVC
         stats = saved.statistics; adaptiveQuality = saved.adaptiveQuality
         preferenceID = macID
     }
@@ -265,20 +268,23 @@ final class DesktopSession: ObservableObject {
         }
         restoringDesktop = false
         let geometry = DesktopStreamGeometry.streamSize(for: display, profile: profile, tablet: usesTabletDisplay)
-        let fps = StreamFrameRatePolicy.targetFramesPerSecond(
-            for: profile,
-            preStreamDisplayMaximum: UIScreen.main.maximumFramesPerSecond
-        )
         let recoveringVideo = adaptiveQuality && recoveryBitrateKbps != nil
         let profileKbps = profile.bitrate / 1000
         let bitrate = recoveringVideo ? min(recoveryBitrateKbps ?? profileKbps, profileKbps) : profileKbps
-        let frameRate = recoveringVideo ? min(fps, 30) : fps
+        let device = ProcessInfo.processInfo
+        let constrained = device.isLowPowerModeEnabled || device.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        let frameRate = StreamFrameRatePolicy.targetFramesPerSecond(for: profile,
+            preStreamDisplayMaximum: UIScreen.main.maximumFramesPerSecond,
+            highRefresh: highRefresh && streamRetryCount == 0, constrained: constrained,
+            recovering: recoveringVideo && (bitrate < 4000 || streamRetryCount > 1))
         guard let config = engine.configuration(forApp: application.id, title: application.name,
             width: Int32(geometry.width), height: Int32(geometry.height), fps: Int32(frameRate), bitrate: Int32(bitrate),
             directTouch: inputMode.usesAbsolutePointer, framePacing: pacing.usesFramePacing, stats: stats) else {
             error = "Refresh your desktop connection before starting the desktop."; return
         }
         streamVisibleSince = nil
+        // Offer HEVC only on the initial attempt. Every retry retains H.264 interoperability.
+        if preferHEVC && streamRetryCount == 0 { TrunklineOfferHEVC(config) }
         stream = config; presenting = true
     }
     func streamBecameAvailable() {
@@ -473,6 +479,11 @@ struct DesktopView: View {
                 }
                 TrunklineSection {
                     Picker("Input", selection: $desktop.inputMode) { ForEach(DesktopInputMode.allCases) { Text($0.title).tag($0) } }
+                    if UIScreen.main.maximumFramesPerSecond > 60 {
+                        Toggle("High refresh rate", isOn: $desktop.highRefresh)
+                            .disabled(desktop.profile == .dataSaver)
+                    }
+                    Toggle("Prefer HEVC when supported", isOn: $desktop.preferHEVC)
                     Toggle("Adapt to network", isOn: $desktop.adaptiveQuality)
                     Picker("Quality limit", selection: $desktop.profile) { ForEach(StreamProfile.allCases) { Text($0.title).tag($0) } }
                     LabeledContent("Connection", value: model.isUsingAwayAccess ? "Direct · Away" : "Local Wi-Fi")

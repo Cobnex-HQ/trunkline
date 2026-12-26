@@ -1,4 +1,12 @@
 #import "TrunklineStream.h"
+#import <VideoToolbox/VideoToolbox.h>
+#import "Limelight.h"
+
+void TrunklineOfferHEVC(StreamConfiguration *config) {
+    if ((config.serverCodecModeSupport & SCM_HEVC) && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
+        config.supportedVideoFormats |= VIDEO_FORMAT_H265;
+    }
+}
 #import "TrunklineDesktopHTTPManager.h"
 #import "TrunklineStreamKeyboard.h"
 #import "Moonlight-Swift.h"

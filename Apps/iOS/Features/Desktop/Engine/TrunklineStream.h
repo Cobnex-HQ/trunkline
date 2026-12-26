@@ -2,6 +2,7 @@
 #import "StreamConfiguration.h"
 
 NS_ASSUME_NONNULL_BEGIN
+FOUNDATION_EXPORT void TrunklineOfferHEVC(StreamConfiguration *config);
 FOUNDATION_EXPORT BOOL TrunklineDesktopStreamAvailable(void);
 FOUNDATION_EXPORT NSDictionary<NSString *, NSNumber *> * _Nullable TrunklineDesktopNetworkSample(void);
 typedef NS_ENUM(NSInteger, TrunklineDesktopDiscoveryFailure) {

@@ -12,6 +12,22 @@ class TouchPad(context:Context, private val move:(Double,Double,String)->Unit,
     var available:()->Boolean={false}
     private var xPos=.5
     private var yPos=.5
+    private val marker=Paint(Paint.ANTI_ALIAS_FLAG).apply { style=Paint.Style.STROKE }
+    private var lastMotion=0L
+    override fun onDraw(canvas:Canvas) {
+        super.onDraw(canvas)
+        if(!relative || !available()) return
+        val age=android.os.SystemClock.uptimeMillis()-lastMotion
+        if(age>=350) return
+        val d=resources.displayMetrics.density
+        marker.strokeWidth=3*d
+        marker.color=Color.BLACK
+        canvas.drawCircle(xPos.toFloat()*width,yPos.toFloat()*height,6*d,marker)
+        marker.strokeWidth=1.5f*d
+        marker.color=Color.WHITE
+        canvas.drawCircle(xPos.toFloat()*width,yPos.toFloat()*height,6*d,marker)
+        postInvalidateDelayed(350-age)
+    }
     private var downX=0f
     private var downY=0f
     private var prevX=0f
@@ -76,6 +92,8 @@ class TouchPad(context:Context, private val move:(Double,Double,String)->Unit,
                 }
                 if(moved) {
                     if(track) {
+                        lastMotion=android.os.SystemClock.uptimeMillis()
+                        postInvalidateOnAnimation()
                         xPos=(xPos+dx/width*1.4).coerceIn(0.0,1.0)
                         yPos=(yPos+dy/height*1.4).coerceIn(0.0,1.0)
                     }
