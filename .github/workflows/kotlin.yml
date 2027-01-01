@@ -24,7 +24,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
       - uses: gradle/actions/setup-gradle@v4
       - run: ./gradlew :shared:test :desktop:test :desktop:installDist :desktop:distZip
       - if: runner.os == 'Linux'
